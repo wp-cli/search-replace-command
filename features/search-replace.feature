@@ -317,6 +317,38 @@ Feature: Do global search/replace
       """
 
   @require-mysql
+  Scenario: Dry runs with logging count each matching row once
+    Given a WP install
+
+    When I run `wp post create --post_content='Plain: https://old.example Escaped: https:\/\/old.example' --porcelain`
+    Then save STDOUT as {POST_ID}
+
+    When I run `wp post create --post_content='https://old.example'`
+    And I run `wp post create --post_content='https:\/\/old.example'`
+
+    And I run `wp search-replace https://old.example https://new.example wp_posts --include-columns=post_content --dry-run --log=replace.log --before_context=0 --after_context=0`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column       | Replacements | Type |
+      | wp_posts | post_content | 3            | SQL  |
+    And the replace.log file should contain:
+      """
+      wp_posts.post_content:{POST_ID}
+      < https://old.example
+      > https://new.example
+      """
+    And the replace.log file should contain:
+      """
+      wp_posts.post_content:{POST_ID}
+      < https:\/\/old.example
+      > https:\/\/new.example
+      """
+
+    When I run `wp search-replace old.example new.example wp_posts --include-columns=post_content --dry-run --log=plain.log`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column       | Replacements | Type |
+      | wp_posts | post_content | 3            | SQL  |
+
+  @require-mysql
   Scenario: Search and replace with quoted strings
     Given a WP install
 
