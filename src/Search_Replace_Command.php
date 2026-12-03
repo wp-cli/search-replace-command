@@ -562,7 +562,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			// Gather what the per-column handling needs for all columns in a single table scan,
 			// instead of scanning the table several times for every column.
 			$column_stats = null;
-			if ( ! $this->regex && ! $this->verbose && 'sqlite' !== Utils\get_db_type() ) {
+			if ( ! $this->regex && ! $this->verbose ) {
 				$column_stats = self::get_column_stats( $table, $columns, $old );
 			}
 
@@ -595,17 +595,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$col_sql          = self::esc_sql_ident( $col );
 					$wpdb->last_error = '';
 
-					if ( 'sqlite' === Utils\get_db_type() ) {
-						// SQLite does not support REGEXP by default, fall back to PHP processing.
-						$serial_row = true;
-					} else {
-						// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-						$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiO]:[1-9]' LIMIT 1" );
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
+					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiO]:[1-9]' LIMIT 1" );
 
-						// When the regex triggers an error, we should fall back to PHP
-						if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
-							$serial_row = true;
-						}
+					// When the regex triggers an error, we should fall back to PHP
+					if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
+						$serial_row = true;
 					}
 				}
 

@@ -194,6 +194,18 @@ Feature: Do global search/replace
       bar
       """
 
+  @require-sqlite
+  Scenario: Use SQL for plain columns and PHP for serialized data on SQLite
+    Given a WP install
+    And I run `wp post create --post_title=sqlite-search-target`
+    And I run `wp option add sr_serialized_match '{"value":"sqlite-search-target"}' --format=json`
+
+    When I run `wp search-replace sqlite-search-target replacement wp_posts wp_options --dry-run`
+    Then STDOUT should be a table containing rows:
+      | Table      | Column       | Replacements | Type |
+      | wp_posts   | post_title   | 1            | SQL  |
+      | wp_options | option_value | 1            | PHP  |
+
   @require-mysql
   Scenario: Quiet search/replace
     Given a WP install
