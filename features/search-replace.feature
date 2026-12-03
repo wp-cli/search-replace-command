@@ -355,6 +355,12 @@ Feature: Do global search/replace
       3
       """
 
+    When I run `wp search-replace old.example new.example wp_posts --include-columns=post_content --dry-run --log=plain-verbose.log --verbose --format=count`
+    Then STDOUT should be:
+      """
+      3
+      """
+
   @require-mysql
   Scenario: Search and replace with quoted strings
     Given a WP install
