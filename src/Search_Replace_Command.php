@@ -619,7 +619,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 						// The dry run count is the number of matching rows, which is already known.
 						$count = $stats['matches'];
 					} else {
-						$count = $this->sql_handle_col( $col, $primary_keys, $table, $old, $new );
+						$count = $this->sql_handle_col( $col, $primary_keys, $table, $old, $new, $stats['matches'] ?? null );
 					}
 				}
 
@@ -733,7 +733,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return array( $table_report, $total_rows );
 	}
 
-	private function sql_handle_col( $col, $primary_keys, $table, $old, $new ) {
+	private function sql_handle_col( $col, $primary_keys, $table, $old, $new, $match_count = null ) {
 		global $wpdb;
 
 		$table_sql = self::esc_sql_ident( $table );
@@ -751,7 +751,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		if ( $this->dry_run ) {
-			if ( $has_json ) {
+			if ( null !== $match_count ) {
+				$count = $match_count;
+			} elseif ( $has_json ) {
 				// Single query with OR to avoid counting rows that match both forms twice.
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
 				$count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql LIKE BINARY %s OR $col_sql LIKE BINARY %s;", '%' . self::esc_like( $old ) . '%', '%' . self::esc_like( $old_json ) . '%' ) );

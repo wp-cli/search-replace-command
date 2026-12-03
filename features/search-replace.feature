@@ -348,6 +348,13 @@ Feature: Do global search/replace
       | Table    | Column       | Replacements | Type |
       | wp_posts | post_content | 3            | SQL  |
 
+    # --verbose skips the column stats, so this covers the fallback count query.
+    When I run `wp search-replace https://old.example https://new.example wp_posts --include-columns=post_content --dry-run --log=verbose.log --verbose --format=count`
+    Then STDOUT should be:
+      """
+      3
+      """
+
   @require-mysql
   Scenario: Search and replace with quoted strings
     Given a WP install
