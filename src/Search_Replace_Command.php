@@ -532,7 +532,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				continue;
 			}
 
-			list( $primary_keys, $columns, $all_columns ) = self::get_columns( $table );
+			list( $primary_keys, $columns, $all_columns, $numeric_keys ) = self::get_columns( $table );
 
 			// since we'll be updating one row at a time,
 			// we need a primary key to identify the row
@@ -607,7 +607,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				if ( $php_only || $this->regex || null !== $serial_row ) {
 					$type = 'PHP';
 					// Nothing to replace in a column without matches.
-					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new );
+					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $numeric_keys );
 				} else {
 					$type = 'SQL';
 					if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
@@ -777,7 +777,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return $count;
 	}
 
-	private function php_handle_col( $col, $primary_keys, $table, $old, $new ) {
+	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $numeric_keys = array() ) {
 		global $wpdb;
 
 		$count    = 0;
@@ -819,7 +819,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 					if ( '' !== $where_sql ) {
 						$where_sql .= ' AND ';
 					}
-					$where_sql .= self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
+					$where_sql .= self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v, in_array( $k, $numeric_keys, true ) );
 				}
 
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
@@ -897,9 +897,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$v = $last_row->{ $k };
 
 					if ( $i < $last_key_index ) {
-						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
+						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v, in_array( $k, $numeric_keys, true ) );
 					} else {
-						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' > ' . self::esc_sql_value( $v );
+						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' > ' . self::esc_sql_value( $v, in_array( $k, $numeric_keys, true ) );
 					}
 				}
 
@@ -998,6 +998,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$table_sql       = self::esc_sql_ident( $table );
 		$primary_keys    = array();
+		$numeric_keys    = array();
 		$text_columns    = array();
 		$all_columns     = array();
 		$suppress_errors = $wpdb->suppress_errors();
@@ -1009,6 +1010,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 			foreach ( $results as $col ) {
 				if ( 'PRI' === $col->Key ) {
 					$primary_keys[] = $col->Field;
+					if ( self::is_numeric_col( $col->Type ) ) {
+						$numeric_keys[] = $col->Field;
+					}
 				}
 				if ( self::is_text_col( $col->Type ) ) {
 					$text_columns[] = $col->Field;
@@ -1017,7 +1021,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 		}
 		$wpdb->suppress_errors( $suppress_errors );
-		return array( $primary_keys, $text_columns, $all_columns );
+		return array( $primary_keys, $text_columns, $all_columns, $numeric_keys );
 	}
 
 	/**
@@ -1102,6 +1106,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return false;
 	}
 
+	private static function is_numeric_col( $type ) {
+		return (bool) preg_match( '/^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|dec|fixed|float|double|real|bit|bool|boolean|year)\b/i', trim( $type ) );
+	}
+
 	private static function esc_like( $old ) {
 		global $wpdb;
 
@@ -1153,14 +1161,17 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Puts MySQL string values in single quotes, to avoid them being interpreted as column names.
 	 *
-	 * @param string|string[] $values A single value or an array of values.
+	 * Integer values for numeric columns are left unquoted, to avoid MySQL's implicit type conversion.
+	 * They are quoted for text columns, where an unquoted `1` would also match `'001'` or `'1abc'`.
+	 *
+	 * @param string|string[] $values  A single value or an array of values.
+	 * @param bool            $numeric Whether the values are compared against a numeric column.
 	 * @return string|string[] A quoted string if given a string, or an array of quoted strings if given an array of strings.
 	 * @phpstan-return ($values is string ? string : string[])
 	 */
-	private static function esc_sql_value( $values ) {
-		$quote = static function ( $v ) {
-			// Don't quote integer values to avoid MySQL's implicit type conversion.
-			if ( preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
+	private static function esc_sql_value( $values, $numeric = false ) {
+		$quote = static function ( $v ) use ( $numeric ) {
+			if ( $numeric && preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
 				return esc_sql( $v );
 			}
 
