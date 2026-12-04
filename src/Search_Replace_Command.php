@@ -1164,14 +1164,14 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * Integer values for numeric columns are left unquoted, to avoid MySQL's implicit type conversion.
 	 * They are quoted for text columns, where an unquoted `1` would also match `'001'` or `'1abc'`.
 	 *
-	 * @param string|string[] $values  A single value or an array of values.
-	 * @param bool            $numeric Whether the values are compared against a numeric column.
+	 * @param string|string[] $values     A single value or an array of values.
+	 * @param bool            $is_numeric Whether the values are compared against a numeric column.
 	 * @return string|string[] A quoted string if given a string, or an array of quoted strings if given an array of strings.
 	 * @phpstan-return ($values is string ? string : string[])
 	 */
-	private static function esc_sql_value( $values, $numeric = false ) {
-		$quote = static function ( $v ) use ( $numeric ) {
-			if ( $numeric && preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
+	private static function esc_sql_value( $values, $is_numeric = false ) {
+		$quote = static function ( $v ) use ( $is_numeric ) {
+			if ( $is_numeric && preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
 				return esc_sql( $v );
 			}
 
