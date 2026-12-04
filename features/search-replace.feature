@@ -1438,6 +1438,35 @@ Feature: Do global search/replace
       Success: Made 0 replacements.
       """
 
+  Scenario: Precise search and replace distinguishes integer-looking text primary keys
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_key_test ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
+    And I run `wp db query "INSERT INTO wp_sr_key_test (id, url) VALUES ('001', 'https://old.example/foo'), ('1', 'https://old.example/bar'), ('1abc', 'https://old.example/baz');"`
+
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_test --all-tables-with-prefix --include-columns=url --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 3 replacements.
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '001';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/foo
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '1';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/bar
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '1abc';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/baz
+      """
+
   @require-mysql
   Scenario: Chunking a regex search and replace works without skipping lines
     Given a WP install
