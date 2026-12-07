@@ -596,7 +596,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$wpdb->last_error = '';
 
 					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiO]:[1-9]' LIMIT 1" );
+					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiOs]:[1-9]' LIMIT 1" );
 
 					// When the regex triggers an error, we should fall back to PHP
 					if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
@@ -1064,7 +1064,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$match = "( $match OR " . $wpdb->prepare( "$col_sql LIKE BINARY %s", '%' . self::esc_like( $old_json ) . '%' ) . ' )';
 			}
 			$selects[] = "SUM( $match )";
-			$selects[] = "MAX( $col_sql REGEXP '^[aiO]:[1-9]' )";
+			$selects[] = "MAX( $col_sql REGEXP '^[aiOs]:[1-9]' )";
 		}
 
 		$table_sql        = self::esc_sql_ident( $table );
