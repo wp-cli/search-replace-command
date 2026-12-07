@@ -253,8 +253,12 @@ class SearchReplacer {
 			if ( $serialised ) {
 				return serialize( $data );
 			}
-		} catch ( Exception $exception ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedCatch -- Intentionally empty.
-
+		} catch ( Exception $exception ) {
+			// $data is the unserialized form here, so returning it would drop the serialization
+			// the caller expects. Let the caller keep its original serialized value instead.
+			if ( $serialised && $recursion_level > 0 ) {
+				throw $exception;
+			}
 		}
 
 		return $data;

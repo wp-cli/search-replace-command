@@ -1308,6 +1308,42 @@ Feature: Do global search/replace
       https://old.example.com/feed
       """
 
+  # Typed properties were added in PHP 7.4.
+  @require-php-7.4
+  Scenario: Search-replace keeps the serialized string around an inconvertible serialized object
+
+    Given a WP install
+    And a search-replace-wrapped-typed-object.php file:
+      """
+      <?php
+      class TypedCereal {
+          public int $count = 0;
+          public string $url = '';
+      }
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () {
+              return [ 'allowed_classes' => [ 'stdClass', 'TypedCereal' ] ];
+          }
+      );
+      // The string does not fit the int property, so unserialize() throws a TypeError.
+      $object   = 'O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}';
+      $replacer = new \WP_CLI\SearchReplacer( 'https://old.example', 'https://much-longer.example' );
+      echo $replacer->run( serialize( $object ) ), PHP_EOL;
+      echo $replacer->run( serialize( array( serialize( $object ), 'https://old.example' ) ) ), PHP_EOL;
+      """
+
+    When I try `wp eval-file search-replace-wrapped-typed-object.php`
+    Then STDERR should contain:
+      """
+      Warning: Skipping an inconvertible serialized object
+      """
+    And STDOUT should be:
+      """
+      s:82:"O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}";
+      a:2:{i:0;s:90:"s:82:"O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}";";i:1;s:27:"https://much-longer.example";}
+      """
+
   @require-mysql
   Scenario: The search_replace_unserialize_options hook allows overriding allowed_classes for unserialize
 
