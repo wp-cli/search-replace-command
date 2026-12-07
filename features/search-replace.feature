@@ -289,6 +289,27 @@ Feature: Do global search/replace
         url	https://example.com/foo.jpg
       """
 
+  Scenario: Search and replace updates byte counts in serialized strings
+    Given a WP install
+
+    When I run `wp post create --post_title='Serialized URL test' --porcelain`
+    Then save STDOUT as {POST_ID}
+
+    # The value is already serialized, so WordPress serializes it again and stores a string that starts with s:.
+    When I run `wp post meta add {POST_ID} _sr_demo_url 's:19:"https://old.example";'`
+    Then STDOUT should not be empty
+
+    When I run `wp search-replace 'https://old.example' 'https://much-longer.example' wp_postmeta --include-columns=meta_value`
+    Then STDOUT should be a table containing rows:
+      | Table       | Column     | Replacements | Type |
+      | wp_postmeta | meta_value | 1            | PHP  |
+
+    When I run `wp post meta get {POST_ID} _sr_demo_url`
+    Then STDOUT should be:
+      """
+      s:27:"https://much-longer.example";
+      """
+
   @require-mysql
   Scenario: Search and replace handles JSON-encoded URLs in post content
     Given a WP install
