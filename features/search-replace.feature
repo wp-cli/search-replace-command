@@ -289,6 +289,27 @@ Feature: Do global search/replace
         url	https://example.com/foo.jpg
       """
 
+  Scenario: Search and replace updates byte counts in serialized strings
+    Given a WP install
+
+    When I run `wp post create --post_title='Serialized URL test' --porcelain`
+    Then save STDOUT as {POST_ID}
+
+    # The value is already serialized, so WordPress serializes it again and stores a string that starts with s:.
+    When I run `wp post meta add {POST_ID} _sr_demo_url 's:19:"https://old.example";'`
+    Then STDOUT should not be empty
+
+    When I run `wp search-replace 'https://old.example' 'https://much-longer.example' wp_postmeta --include-columns=meta_value`
+    Then STDOUT should be a table containing rows:
+      | Table       | Column     | Replacements | Type |
+      | wp_postmeta | meta_value | 1            | PHP  |
+
+    When I run `wp post meta get {POST_ID} _sr_demo_url`
+    Then STDOUT should be:
+      """
+      s:27:"https://much-longer.example";
+      """
+
   @require-mysql
   Scenario: Search and replace handles JSON-encoded URLs in post content
     Given a WP install
@@ -1285,6 +1306,42 @@ Feature: Do global search/replace
     And STDOUT should not contain:
       """
       https://old.example.com/feed
+      """
+
+  # Typed properties were added in PHP 7.4.
+  @require-php-7.4
+  Scenario: Search-replace keeps the serialized string around an inconvertible serialized object
+
+    Given a WP install
+    And a search-replace-wrapped-typed-object.php file:
+      """
+      <?php
+      class TypedCereal {
+          public int $count = 0;
+          public string $url = '';
+      }
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () {
+              return [ 'allowed_classes' => [ 'stdClass', 'TypedCereal' ] ];
+          }
+      );
+      // The string does not fit the int property, so unserialize() throws a TypeError.
+      $object   = 'O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}';
+      $replacer = new \WP_CLI\SearchReplacer( 'https://old.example', 'https://much-longer.example' );
+      echo $replacer->run( serialize( $object ) ), PHP_EOL;
+      echo $replacer->run( serialize( array( serialize( $object ), 'https://old.example' ) ) ), PHP_EOL;
+      """
+
+    When I try `wp eval-file search-replace-wrapped-typed-object.php`
+    Then STDERR should contain:
+      """
+      Warning: Skipping an inconvertible serialized object
+      """
+    And STDOUT should be:
+      """
+      s:82:"O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}";
+      a:2:{i:0;s:90:"s:82:"O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}";";i:1;s:27:"https://much-longer.example";}
       """
 
   @require-mysql

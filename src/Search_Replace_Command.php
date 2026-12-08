@@ -402,6 +402,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( $this->dry_run ) {
 				WP_CLI::error( 'You cannot supply --dry-run and --export at the same time.' );
 			}
+			$export_insert_size = Utils\get_flag_value( $assoc_args, 'export_insert_size', 50 );
+			// phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- See the code, this is deliberate.
+			if ( ! ( (int) $export_insert_size == $export_insert_size && $export_insert_size > 0 ) ) {
+				WP_CLI::error( '`--export_insert_size` expects a positive integer.' );
+			}
+			$this->export_insert_size = (int) $export_insert_size;
 			if ( true === $export ) {
 				$this->export_handle = STDOUT;
 				$this->verbose       = false;
@@ -411,11 +417,6 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$error = error_get_last();
 					WP_CLI::error( sprintf( 'Unable to open export file "%s" for writing: %s.', $export, $error['message'] ?? '(unknown error)' ) );
 				}
-			}
-			$export_insert_size = Utils\get_flag_value( $assoc_args, 'export_insert_size', 50 );
-			// phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- See the code, this is deliberate.
-			if ( (int) $export_insert_size == $export_insert_size && $export_insert_size > 0 ) {
-				$this->export_insert_size = (int) $export_insert_size;
 			}
 			$php_only = true;
 		}
@@ -596,7 +597,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$wpdb->last_error = '';
 
 					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiO]:[1-9]' LIMIT 1" );
+					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiOs]:[1-9]' LIMIT 1" );
 
 					// When the regex triggers an error, we should fall back to PHP
 					if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
@@ -1068,7 +1069,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$match = "( $match OR " . $wpdb->prepare( "$col_sql LIKE BINARY %s", '%' . self::esc_like( $old_json ) . '%' ) . ' )';
 			}
 			$selects[] = "SUM( $match )";
-			$selects[] = "MAX( $col_sql REGEXP '^[aiO]:[1-9]' )";
+			$selects[] = "MAX( $col_sql REGEXP '^[aiOs]:[1-9]' )";
 		}
 
 		$table_sql        = self::esc_sql_ident( $table );
