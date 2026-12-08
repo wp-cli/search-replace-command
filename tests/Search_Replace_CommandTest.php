@@ -118,7 +118,7 @@ class Search_Replace_CommandTest extends TestCase {
 	public function test_esc_sql_key_order() {
 		$this->assertSame( '`id`', self::call( 'esc_sql_key_order', 'id' ) );
 		$this->assertSame( '`id`', self::call( 'esc_sql_key_order', 'id', false ) );
-		$this->assertSame( 'CAST(`id` AS CHAR)', self::call( 'esc_sql_key_order', 'id', true ) );
-		$this->assertSame( 'CAST(`we``ird` AS CHAR)', self::call( 'esc_sql_key_order', 'we`ird', true ) );
+		$this->assertSame( 'CONCAT(`id`)', self::call( 'esc_sql_key_order', 'id', true ) );
+		$this->assertSame( 'CONCAT(`we``ird`)', self::call( 'esc_sql_key_order', 'we`ird', true ) );
 	}
 }

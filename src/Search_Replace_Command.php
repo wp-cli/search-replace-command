@@ -1123,7 +1123,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * Returns the expression used to sort and page through a primary key column.
 	 *
 	 * ENUM and SET columns sort by their declaration index, but compare against a quoted string by label.
-	 * Casting them to a string makes ORDER BY and the `>` paging condition use the same ordering.
+	 * Converting them to a string makes ORDER BY and the `>` paging condition use the same ordering.
+	 * CONCAT() keeps the column's collation, unlike CAST( ... AS CHAR ), which uses the connection collation.
 	 *
 	 * @param string $key     Column name.
 	 * @param bool   $is_enum Whether the column is an ENUM or SET column.
@@ -1131,7 +1132,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 */
 	private static function esc_sql_key_order( $key, $is_enum = false ) {
 		$key_sql = self::esc_sql_ident( $key );
-		return $is_enum ? "CAST({$key_sql} AS CHAR)" : $key_sql;
+		return $is_enum ? "CONCAT({$key_sql})" : $key_sql;
 	}
 
 	private static function esc_like( $old ) {
