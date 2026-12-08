@@ -1525,6 +1525,30 @@ Feature: Do global search/replace
       """
 
   @require-mysql
+  Scenario: Precise search and replace does not revisit rows with an integer-looking ENUM primary key
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_enum_test ( id ENUM('1','2','3','4','5','6','7','8','9','10') NOT NULL PRIMARY KEY, val TEXT NOT NULL );"`
+    And I run `wp db query "INSERT INTO wp_sr_enum_test (id, val) VALUES ('1', 'old'), ('2', 'old'), ('3', 'old'), ('4', 'old'), ('5', 'old'), ('6', 'old'), ('7', 'old'), ('8', 'old'), ('9', 'old'), ('10', 'old');"`
+
+    When I run `wp search-replace old oldold wp_sr_enum_test --all-tables-with-prefix --include-columns=val --precise --dry-run`
+    Then STDOUT should contain:
+      """
+      10 replacements to be made.
+      """
+
+    When I run `wp search-replace old oldold wp_sr_enum_test --all-tables-with-prefix --include-columns=val --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 10 replacements.
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_sr_enum_test WHERE val = 'oldold';" --skip-column-names`
+    Then STDOUT should be:
+      """
+      10
+      """
+
+  @require-mysql
   Scenario: Chunking a regex search and replace works without skipping lines
     Given a WP install
     And a create_sql_file.sh file:
