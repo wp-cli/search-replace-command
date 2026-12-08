@@ -402,6 +402,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( $this->dry_run ) {
 				WP_CLI::error( 'You cannot supply --dry-run and --export at the same time.' );
 			}
+			$export_insert_size = Utils\get_flag_value( $assoc_args, 'export_insert_size', 50 );
+			// phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- See the code, this is deliberate.
+			if ( ! ( (int) $export_insert_size == $export_insert_size && $export_insert_size > 0 ) ) {
+				WP_CLI::error( '`--export_insert_size` expects a positive integer.' );
+			}
+			$this->export_insert_size = (int) $export_insert_size;
 			if ( true === $export ) {
 				$this->export_handle = STDOUT;
 				$this->verbose       = false;
@@ -411,11 +417,6 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$error = error_get_last();
 					WP_CLI::error( sprintf( 'Unable to open export file "%s" for writing: %s.', $export, $error['message'] ?? '(unknown error)' ) );
 				}
-			}
-			$export_insert_size = Utils\get_flag_value( $assoc_args, 'export_insert_size', 50 );
-			// phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- See the code, this is deliberate.
-			if ( (int) $export_insert_size == $export_insert_size && $export_insert_size > 0 ) {
-				$this->export_insert_size = (int) $export_insert_size;
 			}
 			$php_only = true;
 		}
