@@ -1562,6 +1562,10 @@ Feature: Do global search/replace
       2000
       """
 
+    # The scenario only exercises the bug with a case-insensitive connection collation.
+    When I run `wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT @@collation_connection" );'`
+    Then STDOUT should match /_ci$/
+
     When I run `wp search-replace old new wp_sr_enum_case_test --all-tables-with-prefix --include-columns=val --precise`
     Then STDOUT should contain:
       """
