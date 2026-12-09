@@ -257,6 +257,29 @@ Feature: Do global search/replace
       """
     And the return code should be 1
 
+  Scenario: A runtime PCRE error does not overwrite serialized data
+    Given a WP install
+    And a sr-3-repro.php file:
+      """
+      <?php
+      $replacer = new WP_CLI\SearchReplacer( 'old', 'new', false, true, 'u', chr( 1 ) );
+      $input    = serialize( array( 'url' => "https://old.example/\xC3\x28" ) );
+      echo $replacer->run( $input );
+      """
+    When I try `wp eval-file sr-3-repro.php`
+    Then STDERR should contain:
+      """
+      PREG_BAD_UTF8_ERROR (Malformed UTF-8 characters, possibly incorrectly encoded)
+      """
+    And STDOUT should contain:
+      """
+      s:22:"https://old.example/
+      """
+    And STDOUT should not contain:
+      """
+      N;
+      """
+
   @require-mysql
   Scenario: Search and replace within theme mods
     Given a WP install

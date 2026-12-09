@@ -230,15 +230,20 @@ class SearchReplacer {
 					$search_regex .= $this->regex_flags;
 
 					$result = preg_replace( $search_regex, $this->to, $data, $this->regex_limit );
-					if ( null === $result || PREG_NO_ERROR !== preg_last_error() ) {
+					$error  = preg_last_error();
+					if ( null === $result || PREG_NO_ERROR !== $error ) {
+						$error_name = $this->preg_error_message( $error );
 						\WP_CLI::warning(
 							sprintf(
-								'The provided regular expression threw a PCRE error - %s',
-								$this->preg_error_message( $result )
+								'The provided regular expression threw a PCRE error - %s (%s)',
+								$error_name,
+								// phpcs:ignore PHPCompatibility.FunctionUse.NewFunctions.preg_last_error_msgFound -- Guarded with function_exists() for PHP < 8.0.
+								function_exists( 'preg_last_error_msg' ) ? preg_last_error_msg() : $error_name
 							)
 						);
+					} else {
+						$data = $result;
 					}
-					$data = $result;
 				} else {
 					$data = str_replace( $this->from, $this->to, $data );
 					if ( $this->from_json !== $this->from ) {
@@ -293,7 +298,14 @@ class SearchReplacer {
 			$pcre_constants = array_key_exists( 'pcre', $definitions )
 				? $definitions['pcre']
 				: array();
-			$error_names    = array_flip( $pcre_constants );
+			$error_names    = array_flip(
+				array_filter(
+					$pcre_constants,
+					static function ( $value ) {
+						return is_int( $value ) || is_string( $value );
+					}
+				)
+			);
 		}
 
 		return isset( $error_names[ $error ] )
