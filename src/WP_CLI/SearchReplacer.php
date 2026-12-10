@@ -321,10 +321,6 @@ class SearchReplacer {
 	 * @return string         Error message.
 	 */
 	private function preg_error_description( $error ) {
-		if ( function_exists( 'preg_last_error_msg' ) ) {
-			return preg_last_error_msg(); // phpcs:ignore PHPCompatibility.FunctionUse.NewFunctions.preg_last_error_msgFound -- Guarded with function_exists() for PHP < 8.0.
-		}
-
 		$messages = array(
 			PREG_NO_ERROR              => 'No error',
 			PREG_INTERNAL_ERROR        => 'Internal error',
@@ -335,6 +331,10 @@ class SearchReplacer {
 			PREG_JIT_STACKLIMIT_ERROR  => 'JIT stack limit exhausted',
 		);
 
-		return isset( $messages[ $error ] ) ? $messages[ $error ] : 'Unknown error';
+		$fallback = isset( $messages[ $error ] ) ? $messages[ $error ] : 'Unknown error';
+
+		return function_exists( 'preg_last_error_msg' )
+			? preg_last_error_msg() // phpcs:ignore PHPCompatibility.FunctionUse.NewFunctions.preg_last_error_msgFound -- Guarded with function_exists() for PHP < 8.0.
+			: $fallback;
 	}
 }
