@@ -1518,6 +1518,89 @@ Feature: Do global search/replace
       Success: Made 0 replacements.
       """
 
+  Scenario: Precise search and replace distinguishes integer-looking text primary keys
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_key_test ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
+    And I run `wp db query "INSERT INTO wp_sr_key_test (id, url) VALUES ('001', 'https://old.example/foo'), ('1', 'https://old.example/bar'), ('1abc', 'https://old.example/baz');"`
+
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_test --all-tables-with-prefix --include-columns=url --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 3 replacements.
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '001';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/foo
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '1';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/bar
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '1abc';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/baz
+      """
+
+  @require-mysql
+  Scenario: Precise search and replace does not revisit rows with an integer-looking ENUM primary key
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_enum_test ( id ENUM('1','2','3','4','5','6','7','8','9','10') NOT NULL PRIMARY KEY, val TEXT NOT NULL );"`
+    And I run `wp db query "INSERT INTO wp_sr_enum_test (id, val) VALUES ('1', 'old'), ('2', 'old'), ('3', 'old'), ('4', 'old'), ('5', 'old'), ('6', 'old'), ('7', 'old'), ('8', 'old'), ('9', 'old'), ('10', 'old');"`
+
+    When I run `wp search-replace old oldold wp_sr_enum_test --all-tables-with-prefix --include-columns=val --precise --dry-run`
+    Then STDOUT should contain:
+      """
+      10 replacements to be made.
+      """
+
+    When I run `wp search-replace old oldold wp_sr_enum_test --all-tables-with-prefix --include-columns=val --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 10 replacements.
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_sr_enum_test WHERE val = 'oldold';" --skip-column-names`
+    Then STDOUT should be:
+      """
+      10
+      """
+
+  # The ENUM column is case-sensitive, while WordPress connects with a case-insensitive collation.
+  # Sorting by the connection collation would tie 'A' and 'a' and skip rows across the 1000-row chunk boundary.
+  @require-mysql
+  Scenario: Precise search and replace processes every row of a composite key with case-sensitive ENUM labels
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_enum_case_test ( kind ENUM('A','a') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, seq INT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (kind, seq) );"`
+    And I run `wp db query "INSERT INTO wp_sr_enum_case_test (kind, seq, val) SELECT k.kind, 1 + d1.d + 10 * d2.d + 100 * d3.d, 'old' FROM (SELECT 'A' AS kind UNION ALL SELECT 'a') k, (SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d1, (SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d2, (SELECT 0 AS d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d3;"`
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_sr_enum_case_test;" --skip-column-names`
+    Then STDOUT should be:
+      """
+      2000
+      """
+
+    # The scenario only exercises the bug with a case-insensitive connection collation.
+    When I run `wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT @@collation_connection" );'`
+    Then STDOUT should match /_ci$/
+
+    When I run `wp search-replace old new wp_sr_enum_case_test --all-tables-with-prefix --include-columns=val --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 2000 replacements.
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_sr_enum_case_test WHERE val = 'new';" --skip-column-names`
+    Then STDOUT should be:
+      """
+      2000
+      """
+
   @require-mysql
   Scenario: Chunking a regex search and replace works without skipping lines
     Given a WP install
