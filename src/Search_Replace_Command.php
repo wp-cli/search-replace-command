@@ -190,6 +190,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * [--export[=<file>]]
 	 * : Write transformed data as SQL file instead of saving replacements to
 	 * the database. If <file> is not supplied, will output to STDOUT.
+	 * Cannot be combined with `--dry-run`. An existing output file is overwritten.
 	 *
 	 * [--export_insert_size=<rows>]
 	 * : Define number of rows in single INSERT statement when doing SQL export.
