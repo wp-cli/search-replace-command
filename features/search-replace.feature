@@ -269,7 +269,7 @@ Feature: Do global search/replace
     When I try `wp eval-file sr-3-repro.php`
     Then STDERR should contain:
       """
-      PREG_BAD_UTF8_ERROR
+      PREG_BAD_UTF8_ERROR (Malformed UTF-8 characters, possibly incorrectly encoded)
       """
     And STDOUT should contain:
       """

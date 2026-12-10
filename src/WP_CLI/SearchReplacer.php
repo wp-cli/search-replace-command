@@ -237,8 +237,7 @@ class SearchReplacer {
 							sprintf(
 								'The provided regular expression threw a PCRE error - %s (%s)',
 								$error_name,
-								// phpcs:ignore PHPCompatibility.FunctionUse.NewFunctions.preg_last_error_msgFound -- Guarded with function_exists() for PHP < 8.0.
-								function_exists( 'preg_last_error_msg' ) ? preg_last_error_msg() : $error_name
+								$this->preg_error_description( $error )
 							)
 						);
 					} else {
@@ -311,5 +310,31 @@ class SearchReplacer {
 		return isset( $error_names[ $error ] )
 			? $error_names[ $error ]
 			: '<unknown error>';
+	}
+
+	/**
+	 * Get the human-readable message for a PCRE error code.
+	 *
+	 * Mirrors preg_last_error_msg(), which only exists on PHP 8.0+.
+	 *
+	 * @param  integer $error Error code.
+	 * @return string         Error message.
+	 */
+	private function preg_error_description( $error ) {
+		if ( function_exists( 'preg_last_error_msg' ) ) {
+			return preg_last_error_msg(); // phpcs:ignore PHPCompatibility.FunctionUse.NewFunctions.preg_last_error_msgFound -- Guarded with function_exists() for PHP < 8.0.
+		}
+
+		$messages = array(
+			PREG_NO_ERROR              => 'No error',
+			PREG_INTERNAL_ERROR        => 'Internal error',
+			PREG_BACKTRACK_LIMIT_ERROR => 'Backtrack limit exhausted',
+			PREG_RECURSION_LIMIT_ERROR => 'Recursion limit exhausted',
+			PREG_BAD_UTF8_ERROR        => 'Malformed UTF-8 characters, possibly incorrectly encoded',
+			PREG_BAD_UTF8_OFFSET_ERROR => 'The offset did not correspond to the beginning of a valid UTF-8 code point',
+			PREG_JIT_STACKLIMIT_ERROR  => 'JIT stack limit exhausted',
+		);
+
+		return isset( $messages[ $error ] ) ? $messages[ $error ] : 'Unknown error';
 	}
 }
