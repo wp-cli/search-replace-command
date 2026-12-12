@@ -1160,12 +1160,13 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 */
 	private static function esc_sql_value( $values ) {
 		$quote = static function ( $v ) {
-			// Don't quote integer values to avoid MySQL's implicit type conversion.
-			if ( preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
-				return esc_sql( $v );
-			}
-
-			// Put any string values between single quotes.
+			// Always quote, even integer-looking values. These values are
+			// primary keys read back as strings, and the key column may be
+			// a text type: emitting them unquoted makes MySQL compare
+			// numerically, so distinct text keys like '001' and '1' match
+			// the same lookup and one row is skipped. Quoting is also
+			// correct for numeric key columns, as MySQL converts the
+			// string literal for the comparison.
 			return "'" . esc_sql( $v ) . "'";
 		};
 

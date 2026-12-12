@@ -1271,6 +1271,40 @@ Feature: Do global search/replace
       Success: 1 replacement to be made.
       """
 
+  # Regression test for https://github.com/wp-cli/search-replace-command/issues/259
+  @require-mysql
+  Scenario: Precise search-replace handles integer-looking text primary keys
+    Given a WP install
+    And a test_db.sql file:
+      """
+      CREATE TABLE `wp_sr_key_test` (
+        `id` VARCHAR(10) NOT NULL,
+        `url` TEXT NOT NULL,
+        PRIMARY KEY (`id`)
+      ) ENGINE=InnoDB;
+      INSERT INTO `wp_sr_key_test` VALUES ('001', 'https://old.example/foo');
+      INSERT INTO `wp_sr_key_test` VALUES ('1', 'https://old.example/bar');
+      """
+    And I run `wp db query "SOURCE test_db.sql;"`
+
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_test --all-tables-with-prefix --include-columns=url --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 2 replacements.
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '001';" --skip-column-names`
+    Then STDOUT should contain:
+      """
+      https://new.example/foo
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '1';" --skip-column-names`
+    Then STDOUT should contain:
+      """
+      https://new.example/bar
+      """
+
   # Regression test for https://github.com/wp-cli/search-replace-command/issues/68
   @require-mysql
   Scenario: Incomplete classes are handled gracefully during (un)serialization
