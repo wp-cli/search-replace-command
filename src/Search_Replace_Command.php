@@ -1152,7 +1152,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
-	 * Puts MySQL string values in single quotes, to avoid them being interpreted as column names.
+	 * Puts MySQL values in single quotes, to avoid them being interpreted as column names.
+	 *
+	 * Integer-looking values are quoted too: for a text column, an unquoted `1` would also match `'001'` or `'1abc'`.
+	 * MySQL converts a quoted value to the column type when comparing it against a numeric column.
 	 *
 	 * @param string|string[] $values A single value or an array of values.
 	 * @return string|string[] A quoted string if given a string, or an array of quoted strings if given an array of strings.
@@ -1160,12 +1163,6 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 */
 	private static function esc_sql_value( $values ) {
 		$quote = static function ( $v ) {
-			// Don't quote integer values to avoid MySQL's implicit type conversion.
-			if ( preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
-				return esc_sql( $v );
-			}
-
-			// Put any string values between single quotes.
 			return "'" . esc_sql( $v ) . "'";
 		};
 
