@@ -533,7 +533,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				continue;
 			}
 
-			list( $primary_keys, $columns, $all_columns ) = self::get_columns( $table );
+			list( $primary_keys, $columns, $all_columns, $enum_set_primary_keys ) = self::get_columns( $table );
 
 			// since we'll be updating one row at a time,
 			// we need a primary key to identify the row
@@ -608,7 +608,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				if ( $php_only || $this->regex || null !== $serial_row ) {
 					$type = 'PHP';
 					// Nothing to replace in a column without matches.
-					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new );
+					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys );
 				} else {
 					$type = 'SQL';
 					if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
@@ -778,7 +778,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return $count;
 	}
 
-	private function php_handle_col( $col, $primary_keys, $table, $old, $new ) {
+	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys = array() ) {
 		global $wpdb;
 
 		$count    = 0;
@@ -798,16 +798,23 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$where_key = "WHERE $base_key_condition";
 		}
 
-		$escaped_primary_keys = self::esc_sql_ident( $primary_keys );
-		$primary_keys_sql     = implode( ',', $escaped_primary_keys );
-		$order_by_keys        = array_map(
-			static function ( $key ) {
-				return "{$key} ASC";
+		// Use CONCAT() for ENUM/SET primary keys so ORDER BY and cursor comparisons
+		// both use string order rather than mixing declaration-index order with string comparison.
+		$enum_set_primary_keys = array_flip( $enum_set_primary_keys );
+		$escaped_primary_keys  = self::esc_sql_ident( $primary_keys );
+		$primary_keys_sql      = implode( ',', $escaped_primary_keys );
+		$order_by_keys         = array_map(
+			static function ( $key, $escaped_key ) use ( $enum_set_primary_keys ) {
+				if ( isset( $enum_set_primary_keys[ $key ] ) ) {
+					return "CONCAT({$escaped_key}) ASC";
+				}
+				return "{$escaped_key} ASC";
 			},
+			$primary_keys,
 			$escaped_primary_keys
 		);
-		$order_by_sql         = 'ORDER BY ' . implode( ',', $order_by_keys );
-		$limit                = 1000;
+		$order_by_sql          = 'ORDER BY ' . implode( ',', $order_by_keys );
+		$limit                 = 1000;
 
 		// 2 errors:
 		// - WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
@@ -820,7 +827,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 					if ( '' !== $where_sql ) {
 						$where_sql .= ' AND ';
 					}
-					$where_sql .= self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
+					$where_value = isset( $enum_set_primary_keys[ $k ] ) ? "'" . esc_sql( $v ) . "'" : self::esc_sql_value( $v );
+					$where_sql  .= self::esc_sql_ident( $k ) . ' = ' . $where_value;
 				}
 
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
@@ -897,10 +905,18 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$k = $primary_keys[ $i ];
 					$v = $last_row->{ $k };
 
-					if ( $i < $last_key_index ) {
-						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
+					if ( isset( $enum_set_primary_keys[ $k ] ) ) {
+						$key_expr  = 'CONCAT(' . self::esc_sql_ident( $k ) . ')';
+						$key_value = "'" . esc_sql( $v ) . "'";
 					} else {
-						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' > ' . self::esc_sql_value( $v );
+						$key_expr  = self::esc_sql_ident( $k );
+						$key_value = self::esc_sql_value( $v );
+					}
+
+					if ( $i < $last_key_index ) {
+						$next_key_subconditions[] = $key_expr . ' = ' . $key_value;
+					} else {
+						$next_key_subconditions[] = $key_expr . ' > ' . $key_value;
 					}
 				}
 
@@ -997,11 +1013,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private static function get_columns( $table ) {
 		global $wpdb;
 
-		$table_sql       = self::esc_sql_ident( $table );
-		$primary_keys    = array();
-		$text_columns    = array();
-		$all_columns     = array();
-		$suppress_errors = $wpdb->suppress_errors();
+		$table_sql             = self::esc_sql_ident( $table );
+		$primary_keys          = array();
+		$text_columns          = array();
+		$all_columns           = array();
+		$enum_set_primary_keys = array();
+		$suppress_errors       = $wpdb->suppress_errors();
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
 		$results = $wpdb->get_results( "DESCRIBE $table_sql" );
@@ -1010,6 +1027,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 			foreach ( $results as $col ) {
 				if ( 'PRI' === $col->Key ) {
 					$primary_keys[] = $col->Field;
+					if ( preg_match( '/^(?:enum|set)\(/i', $col->Type ) ) {
+						$enum_set_primary_keys[] = $col->Field;
+					}
 				}
 				if ( self::is_text_col( $col->Type ) ) {
 					$text_columns[] = $col->Field;
@@ -1018,7 +1038,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 		}
 		$wpdb->suppress_errors( $suppress_errors );
-		return array( $primary_keys, $text_columns, $all_columns );
+		return array( $primary_keys, $text_columns, $all_columns, $enum_set_primary_keys );
 	}
 
 	/**
