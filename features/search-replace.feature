@@ -1783,8 +1783,8 @@ Feature: Do global search/replace
     And I run `wp db query "INSERT INTO wp_enum_pk (id, val) VALUES ('b', 'foo'), ('a', 'foo');"`
     And I run `wp db query "CREATE TABLE wp_enum_num_pk ( id ENUM('10', '2', '1') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
     And I run `wp db query "INSERT INTO wp_enum_num_pk (id, val) VALUES ('10', 'foo'), ('2', 'foo'), ('1', 'foo');"`
-    And I run `wp db query "CREATE TABLE wp_set_pk ( id SET('b', 'a') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
-    And I run `wp db query "INSERT INTO wp_set_pk (id, val) VALUES ('b', 'foo'), ('a', 'foo'), ('b,a', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_set_pk ( id SET('a', 'b') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_set_pk (id, val) VALUES ('a', 'foo'), ('b', 'foo'), ('a,b', 'foo');"`
     And I run `wp db query "CREATE TABLE wp_enum_composite_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
     And I run `wp db query "INSERT INTO wp_enum_composite_pk (status, num, val) VALUES ('b', 1, 'foo'), ('b', 2, 'foo'), ('a', 1, 'foo');"`
 
@@ -1817,8 +1817,8 @@ Feature: Do global search/replace
     Then STDOUT should be a table containing rows:
       | id  | val     |
       | a   | foo-bar |
+      | a,b | foo-bar |
       | b   | foo-bar |
-      | b,a | foo-bar |
 
     When I run `wp db query "SELECT status, num, val FROM wp_enum_composite_pk ORDER BY CONCAT(status) ASC, num ASC;"`
     Then STDOUT should be a table containing rows:

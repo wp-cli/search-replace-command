@@ -865,12 +865,16 @@ class Search_Replace_Command extends WP_CLI_Command {
 					// In dry-run mode, count replacements once a change has been detected.
 					++$count;
 				} else {
-					$update_where = array();
+					$update_where        = array();
+					$update_where_format = ! empty( $enum_set_primary_keys ) ? array() : null;
 					foreach ( (array) $keys as $k => $v ) {
 						$update_where[ $k ] = $v;
+						if ( null !== $update_where_format ) {
+							$update_where_format[] = isset( $enum_set_primary_keys[ $k ] ) ? '%s' : ( $wpdb->field_types[ $k ] ?? '%s' );
+						}
 					}
 
-					$result = $wpdb->update( $table, array( $col => $value ), $update_where );
+					$result = $wpdb->update( $table, array( $col => $value ), $update_where, null, $update_where_format );
 					if ( false === $result ) {
 						if ( empty( $this->update_error_columns[ $table ][ $col ] ) ) {
 							$this->update_error_columns[ $table ][ $col ] = true;
