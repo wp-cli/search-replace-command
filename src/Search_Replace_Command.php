@@ -824,13 +824,14 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$tx_max_row_bytes     = 262144; // 256 KiB single-row cap for batched transaction writes.
 		$tx_max_batch_bytes   = 2097152; // 2 MiB cumulative writeset cap per transaction batch.
 		$can_use_tx           = ! $this->dry_run && self::can_start_transaction();
-		$inline_select_cols   = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END AS `__wp_cli_col_val`, LENGTH({$col_sql}) AS `__wp_cli_col_len`";
+		$pk_count             = count( $primary_keys );
+		$inline_select_cols   = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
 
 		// 2 errors:
 		// - WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
 		// - WordPress.CodeAnalysis.AssignmentInCondition -- no reason to do copy-paste for a single valid assignment in while
 		// phpcs:ignore
-		while ( $rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$limit}" ) ) {
+		while ( $rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$limit}", ARRAY_N ) ) {
 			$in_transaction = false;
 			$tx_thread_id   = 0;
 			$tx_batch       = array();
@@ -839,15 +840,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 			try {
 				foreach ( $rows as $row ) {
 					$keys = new \stdClass();
-					foreach ( $primary_keys as $pk ) {
-						$keys->{ $pk } = $row->{ $pk };
+					foreach ( $primary_keys as $pk_idx => $pk ) {
+						$keys->{ $pk } = $row[ $pk_idx ];
 					}
 
-					$col_len = $row->__wp_cli_col_len;
+					$col_len = $row[ $pk_count + 1 ];
 					if ( null === $col_len ) {
 						$col_value = null;
 					} elseif ( (int) $col_len <= $inline_max_bytes ) {
-						$col_value = $row->__wp_cli_col_val;
+						$col_value = $row[ $pk_count ];
 					} else {
 						$where_sql = '';
 						foreach ( (array) $keys as $k => $v ) {
@@ -917,7 +918,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 								if ( 0 !== $tx_thread_id ) {
 									$in_transaction = true;
 								} else {
-									$wpdb->query( 'ROLLBACK' );
+									$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
 								}
 							}
 						}
@@ -933,14 +934,14 @@ class Search_Replace_Command extends WP_CLI_Command {
 								// in the open transaction. Roll back on the current session if intact, then replay
 								// the uncommitted batch row-by-row in autocommit mode so writes and counts stay exact.
 								if ( ! $reconnected ) {
-									$wpdb->query( 'ROLLBACK' );
+									$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
 								}
 								$in_transaction = false;
 								$tx_thread_id   = 0;
 
 								$replay = $tx_batch;
 								if ( false === $result ) {
-									$replay[] = array( $update_where, $value );
+									$replay[] = array( $update_where, $value, $col_value );
 								} else {
 									// Reconnected: server rolled back $tx_batch, while the current update already
 									// succeeded in autocommit on the fresh connection.
@@ -953,7 +954,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 								continue;
 							}
 
-							$tx_batch[] = array( $update_where, $value );
+							$tx_batch[] = array( $update_where, $value, $col_value );
 							$tx_bytes  += $val_bytes;
 						} else {
 							if ( false === $result ) {
@@ -975,7 +976,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				}
 			} catch ( \Throwable $e ) {
 				if ( $in_transaction ) {
-					$wpdb->query( 'ROLLBACK' );
+					$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
 					$in_transaction = false;
 				}
 				throw $e;
@@ -1000,7 +1001,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 				for ( $i = 0; $i <= $last_key_index; $i++ ) {
 					$k = $primary_keys[ $i ];
-					$v = $last_row->{ $k };
+					$v = $last_row[ $i ];
 
 					if ( $i < $last_key_index ) {
 						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
@@ -1275,12 +1276,13 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Replays a batch of updates row-by-row in autocommit mode after a transaction rollback or reconnect.
 	 *
-	 * @param string                                      $table  Table name.
-	 * @param string                                      $col    Column name.
-	 * @param array<int, array{0: array<string, mixed>, 1: mixed}> $batch Pending updates.
+	 * @param string                                                      $table       Table name.
+	 * @param string                                                      $col         Column name.
+	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch    Pending updates `[ $where, $new_val, $old_val ]`.
+	 * @param bool                                                        $match_old   When true, restrict each UPDATE with `AND col = $old_val` (CAS) so already-committed rows are not rewritten.
 	 * @return int Number of successfully applied updates.
 	 */
-	private function replay_updates_autocommit( $table, $col, array $batch ) {
+	private function replay_updates_autocommit( $table, $col, array $batch, $match_old = false ) {
 		global $wpdb;
 
 		$applied = 0;
@@ -1288,9 +1290,31 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( ! empty( $this->update_error_columns[ $table ][ $col ] ) ) {
 				break;
 			}
-			$res = $wpdb->update( $table, array( $col => $item[1] ), $item[0] );
+			$where = $item[0];
+			if ( $match_old ) {
+				$where[ $col ] = $item[2];
+			}
+			$res = $wpdb->update( $table, array( $col => $item[1] ), $where );
 			if ( false === $res ) {
 				$this->record_update_error( $table, $col );
+				continue;
+			}
+			if ( $match_old && 0 === $res ) {
+				// Row did not match the old value: count it only if the server had already committed `$new_val`.
+				$where_sql = '';
+				foreach ( $item[0] as $k => $v ) {
+					if ( '' !== $where_sql ) {
+						$where_sql .= ' AND ';
+					}
+					$where_sql .= self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
+				}
+				$table_sql = self::esc_sql_ident( $table );
+				$col_sql   = self::esc_sql_ident( $col );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident/esc_sql_value
+				$current = $wpdb->get_var( "SELECT {$col_sql} FROM {$table_sql} WHERE {$where_sql}" );
+				if ( $current === $item[1] ) {
+					++$applied;
+				}
 				continue;
 			}
 			++$applied;
@@ -1302,33 +1326,46 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Commits an open transaction batch if the mysqli session is intact, or replays in autocommit mode on failure.
 	 *
-	 * @param string                                      $table        Table name.
-	 * @param string                                      $col          Column name.
-	 * @param array<int, array{0: array<string, mixed>, 1: mixed}> $batch Pending updates.
-	 * @param int                                         $tx_thread_id Expected mysqli thread ID.
+	 * @param string                                                      $table        Table name.
+	 * @param string                                                      $col          Column name.
+	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch     Pending updates `[ $where, $new_val, $old_val ]`.
+	 * @param int                                                         $tx_thread_id Expected mysqli thread ID.
 	 * @return int Number of committed updates.
 	 */
 	private function commit_or_replay_batch( $table, $col, array $batch, $tx_thread_id ) {
 		global $wpdb;
 
 		if ( empty( $batch ) ) {
-			$wpdb->query( 'COMMIT' );
+			$wpdb->query( 'COMMIT AND NO CHAIN NO RELEASE' );
 			return 0;
 		}
 
 		$current_thread_id = self::get_mysqli_thread_id();
 		if ( 0 !== $tx_thread_id && $current_thread_id !== $tx_thread_id ) {
+			// Reconnected BEFORE COMMIT was issued: server definitely rolled back the old transaction.
 			return $this->replay_updates_autocommit( $table, $col, $batch );
 		}
 
 		$wpdb->last_error = '';
-		$committed        = $wpdb->query( 'COMMIT' );
-		if ( 0 !== $tx_thread_id && self::get_mysqli_thread_id() !== $tx_thread_id ) {
-			// COMMIT reconnected onto a fresh session; the server rolled back the old transaction.
-			return $this->replay_updates_autocommit( $table, $col, $batch );
+		$committed        = $wpdb->query( 'COMMIT AND NO CHAIN NO RELEASE' );
+		$commit_errno     = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? (int) $wpdb->dbh->errno : 0;
+		$reconnected      = ( 0 !== $tx_thread_id && self::get_mysqli_thread_id() !== $tx_thread_id );
+		$ambiguous        = $reconnected || in_array( $commit_errno, array( 2006, 2013 ), true );
+
+		if ( $ambiguous ) {
+			// Connection dropped during COMMIT: the server may have applied the batch before disconnecting.
+			// On tables that may have triggers, do not replay blindly to avoid firing triggers twice.
+			if ( self::table_has_triggers( $table ) ) {
+				$wpdb->last_error = $wpdb->last_error ?: 'Lost connection during COMMIT; batch outcome is unknown on a table that may have triggers.';
+				$this->record_update_error( $table, $col );
+				return 0;
+			}
+			// Verified trigger-free table: replay with CAS (`AND col = old_val`) so already-committed rows are untouched.
+			return $this->replay_updates_autocommit( $table, $col, $batch, true );
 		}
+
 		if ( false === $committed || '' !== $wpdb->last_error ) {
-			$wpdb->query( 'ROLLBACK' );
+			$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
 			return $this->replay_updates_autocommit( $table, $col, $batch );
 		}
 
@@ -1337,7 +1374,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 	/**
 	 * Checks whether it is safe to start a MySQL transaction for chunked updates
-	 * (mysqli driver active and session is in standard autocommit mode).
+	 * (mysqli driver active, standard autocommit mode, and no transaction currently active).
 	 *
 	 * @return bool
 	 */
@@ -1351,9 +1388,21 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$prev_suppress    = $wpdb->suppress_errors( true );
 		$wpdb->last_error = '';
 		$autocommit       = $wpdb->get_var( 'SELECT @@autocommit' );
+		if ( '' !== $wpdb->last_error || '1' !== (string) $autocommit ) {
+			$wpdb->last_error = '';
+			$wpdb->suppress_errors( $prev_suppress );
+			return false;
+		}
+
+		// Probe actual transaction state without implicitly committing: `SET TRANSACTION READ WRITE`
+		// fails with MySQL/MariaDB error 1568 when a transaction is already active, while leaving
+		// any caller-owned active transaction intact and uncommitted.
+		$wpdb->last_error = '';
+		$probe_ok         = ( false !== $wpdb->query( 'SET TRANSACTION READ WRITE' ) && '' === $wpdb->last_error );
+		$wpdb->last_error = '';
 		$wpdb->suppress_errors( $prev_suppress );
 
-		return '' === $wpdb->last_error && '1' === (string) $autocommit;
+		return $probe_ok;
 	}
 
 	/**
@@ -1445,14 +1494,26 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$can_see          = false;
 			$prev_suppress    = $wpdb->suppress_errors( true );
 			$wpdb->last_error = '';
-			$grants           = $wpdb->get_col( 'SHOW GRANTS FOR CURRENT_USER()' );
+			$partial_revokes  = $wpdb->get_var( 'SELECT @@partial_revokes' );
+			$has_partial_rev  = ( '' === $wpdb->last_error && ( '1' === (string) $partial_revokes || 'ON' === strtoupper( (string) $partial_revokes ) ) );
+			$wpdb->last_error = '';
+			$grants           = $has_partial_rev ? array() : $wpdb->get_col( 'SHOW GRANTS FOR CURRENT_USER()' );
+			$grants_error     = $wpdb->last_error;
+			$wpdb->last_error = '';
 			$wpdb->suppress_errors( $prev_suppress );
 
-			if ( '' === $wpdb->last_error && is_array( $grants ) ) {
+			// Conservatively retain rescans whenever `partial_revokes` is enabled or any REVOKE row appears.
+			if ( ! $has_partial_rev && '' === $grants_error && is_array( $grants ) ) {
 				foreach ( $grants as $grant ) {
-					if ( is_string( $grant ) && self::grant_allows_trigger_visibility( $grant, $db_name ) ) {
-						$can_see = true;
+					if ( ! is_string( $grant ) ) {
+						continue;
+					}
+					if ( 0 === stripos( ltrim( $grant ), 'REVOKE ' ) ) {
+						$can_see = false;
 						break;
+					}
+					if ( self::grant_allows_trigger_visibility( $grant, $db_name ) ) {
+						$can_see = true;
 					}
 				}
 			}

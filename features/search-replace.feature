@@ -1838,3 +1838,34 @@ Feature: Do global search/replace
       """
       7/7
       """
+
+    # Primary key named `__wp_cli_col_len` must never collide with inline column fetch results
+    When I run `wp eval 'global $wpdb; $wpdb->query( "CREATE TABLE wp_sr_pk_alias ( __wp_cli_col_len INT PRIMARY KEY, body TEXT ) ENGINE=InnoDB" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (1, \"foo\"), (3, \"safe\")" );'`
+    And I run `wp search-replace foo bar wp_sr_pk_alias --precise --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval 'global $wpdb; $rows = $wpdb->get_results( "SELECT __wp_cli_col_len, body FROM wp_sr_pk_alias ORDER BY __wp_cli_col_len", ARRAY_N ); echo $rows[0][0] . ":" . $rows[0][1] . "|" . $rows[1][0] . ":" . $rows[1][1];'`
+    Then STDOUT should be:
+      """
+      1:bar|3:safe
+      """
+
+    # Caller-owned active transaction must not be implicitly committed by batch transactions
+    When I run `wp eval 'global $wpdb; $wpdb->query( "START TRANSACTION" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (10, \"caller-uncommitted\")" ); WP_CLI::runcommand( "search-replace bar baz wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] ); $wpdb->query( "ROLLBACK" );'`
+    And I run `wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT COUNT(*) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 10" ) . ":" . $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" );'`
+    Then STDOUT should be:
+      """
+      0:bar
+      """
+
+    # completion_type=1 (CHAIN) must not leave a trailing oversized row uncommitted
+    When I run `wp eval 'global $wpdb; $wpdb->query( "UPDATE wp_sr_pk_alias SET body = \"chainold\" WHERE __wp_cli_col_len = 1" ); $wpdb->query( $wpdb->prepare( "UPDATE wp_sr_pk_alias SET body = %s WHERE __wp_cli_col_len = 3", "chainold-" . str_repeat( "x", 270000 ) ) );'`
+    And I run `wp eval 'global $wpdb; $wpdb->query( "SET SESSION completion_type = 1" ); WP_CLI::runcommand( "search-replace chainold chainnew wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] );'`
+    And I run `wp eval 'global $wpdb; $r1 = $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" ); $r3 = $wpdb->get_var( "SELECT LEFT(body, 9) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 3" ); echo $r1 . "|" . $r3;'`
+    Then STDOUT should be:
+      """
+      chainnew|chainnew-
+      """
