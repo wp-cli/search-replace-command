@@ -1775,3 +1775,39 @@ Feature: Do global search/replace
       """
       Plain other.example content
       """
+
+  @require-mysql
+  Scenario: Replace serialized values larger than the inline fetch threshold
+    Given a WP install
+    And I run `wp eval '$payload = [ "pad" => str_repeat( "x", 24576 ), "url" => "http://oversized.example/path" ]; update_option( "sr_oversized_opt", $payload );'`
+
+    When I run `wp search-replace http://oversized.example https://replaced.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval '$v = get_option( "sr_oversized_opt" ); echo strlen( $v["pad"] ) . ":" . $v["url"];'`
+    Then STDOUT should be:
+      """
+      24576:https://replaced.example/path
+      """
+
+  @require-mysql
+  Scenario: Re-scan subsequent columns when a table has an UPDATE trigger
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_trigger_test ( id INT UNSIGNED NOT NULL AUTO_INCREMENT, col_a TEXT, col_b TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "CREATE TRIGGER trg_sr_inject BEFORE UPDATE ON wp_sr_trigger_test FOR EACH ROW BEGIN IF NEW.col_a <> OLD.col_a THEN SET NEW.col_b = 'from_trigger http://old.example/2'; END IF; END;"`
+    And I run `wp db query "INSERT INTO wp_sr_trigger_test (col_a, col_b) VALUES ('a:1:{s:3:\"url\";s:20:\"http://old.example/1\";}', 'untouched');"`
+
+    When I run `wp search-replace http://old.example https://new.example wp_sr_trigger_test`
+    Then STDOUT should contain:
+      """
+      Success: Made 2 replacements.
+      """
+
+    When I run `wp db query "SELECT col_b FROM wp_sr_trigger_test WHERE id=1;" --skip-column-names`
+    Then STDOUT should be:
+      """
+      from_trigger https://new.example/2
+      """

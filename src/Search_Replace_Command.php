@@ -820,7 +820,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		);
 		$order_by_sql         = 'ORDER BY ' . implode( ',', $order_by_keys );
 		$limit                = 500;
-		$inline_max_bytes     = 262144; // 256 KiB inline fetch threshold to avoid N+1 SELECTs while bounding memory.
+		$inline_max_bytes     = 16384; // 16 KiB inline fetch threshold to avoid N+1 SELECT queries while bounding memory.
+		$tx_max_row_bytes     = 262144; // 256 KiB single-row cap for batched transaction writes.
+		$tx_max_batch_bytes   = 2097152; // 2 MiB cumulative writeset cap per transaction batch.
 		$can_use_tx           = ! $this->dry_run && self::can_start_transaction();
 		$inline_select_cols   = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END AS `__wp_cli_col_val`, LENGTH({$col_sql}) AS `__wp_cli_col_len`";
 
@@ -830,7 +832,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		// phpcs:ignore
 		while ( $rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$limit}" ) ) {
 			$in_transaction = false;
-			$chunk_count    = 0;
+			$tx_thread_id   = 0;
+			$tx_batch       = array();
+			$tx_bytes       = 0;
 
 			try {
 				foreach ( $rows as $row ) {
@@ -893,49 +897,79 @@ class Search_Replace_Command extends WP_CLI_Command {
 							$update_where[ $k ] = $v;
 						}
 
-						if ( $can_use_tx && ! $in_transaction ) {
-							$in_transaction = ( false !== $wpdb->query( 'START TRANSACTION' ) );
+						$val_bytes = is_string( $value ) ? strlen( $value ) : 0;
+
+						// Keep transaction writesets bounded: flush before an oversized row or when the byte cap is reached.
+						if ( $in_transaction && ( $val_bytes > $tx_max_row_bytes || ( $tx_bytes + $val_bytes ) > $tx_max_batch_bytes ) ) {
+							$count         += $this->commit_or_replay_batch( $table, $col, $tx_batch, $tx_thread_id );
+							$in_transaction = false;
+							$tx_thread_id   = 0;
+							$tx_batch       = array();
+							$tx_bytes       = 0;
+							if ( ! empty( $this->update_error_columns[ $table ][ $col ] ) ) {
+								continue;
+							}
+						}
+
+						if ( $can_use_tx && $val_bytes <= $tx_max_row_bytes && ! $in_transaction ) {
+							$tx_thread_id = self::get_mysqli_thread_id();
+							if ( 0 !== $tx_thread_id && false !== $wpdb->query( 'START TRANSACTION' ) ) {
+								$in_transaction = true;
+							} else {
+								$tx_thread_id = 0;
+							}
 						}
 
 						$result = $wpdb->update( $table, array( $col => $value ), $update_where );
-						if ( false === $result ) {
-							if ( empty( $this->update_error_columns[ $table ][ $col ] ) ) {
-								$this->update_error_columns[ $table ][ $col ] = true;
-								if ( $wpdb->last_error ) {
-									WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
-								} else {
-									WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s'.", $col, $table ) );
-								}
-							}
-							continue;
-						}
 
-						// Count committed updates after the chunk commits (or immediately if not in a transaction).
 						if ( $in_transaction ) {
-							++$chunk_count;
+							$current_thread_id = self::get_mysqli_thread_id();
+							$reconnected       = ( 0 !== $tx_thread_id && $current_thread_id !== $tx_thread_id );
+
+							if ( false === $result || $reconnected ) {
+								// A deadlock (1213), error, or reconnect (2006) may have rolled back earlier rows
+								// in the open transaction. Roll back on the current session if intact, then replay
+								// the uncommitted batch row-by-row in autocommit mode so writes and counts stay exact.
+								if ( ! $reconnected ) {
+									$wpdb->query( 'ROLLBACK' );
+								}
+								$in_transaction = false;
+								$tx_thread_id   = 0;
+
+								$replay = $tx_batch;
+								if ( false === $result ) {
+									$replay[] = array( $update_where, $value );
+								} else {
+									// Reconnected: server rolled back $tx_batch, while the current update already
+									// succeeded in autocommit on the fresh connection.
+									++$count;
+								}
+								$tx_batch = array();
+								$tx_bytes = 0;
+
+								$count += $this->replay_updates_autocommit( $table, $col, $replay );
+								continue;
+							}
+
+							$tx_batch[] = array( $update_where, $value );
+							$tx_bytes  += $val_bytes;
 						} else {
+							if ( false === $result ) {
+								$this->record_update_error( $table, $col );
+								continue;
+							}
+
 							++$count;
 						}
 					}
 				}
 
 				if ( $in_transaction ) {
-					$wpdb->last_error = '';
-					$committed        = $wpdb->query( 'COMMIT' );
-					$in_transaction   = false;
-					if ( false === $committed || '' !== $wpdb->last_error ) {
-						$wpdb->query( 'ROLLBACK' );
-						WP_CLI::warning(
-							sprintf(
-								"Error committing updates for column '%s' in table '%s': %s",
-								$col,
-								$table,
-								$wpdb->last_error ? $wpdb->last_error : 'COMMIT failed'
-							)
-						);
-					} else {
-						$count += $chunk_count;
-					}
+					$count         += $this->commit_or_replay_batch( $table, $col, $tx_batch, $tx_thread_id );
+					$in_transaction = false;
+					$tx_thread_id   = 0;
+					$tx_batch       = array();
+					$tx_bytes       = 0;
 				}
 			} catch ( \Throwable $e ) {
 				if ( $in_transaction ) {
@@ -1202,6 +1236,100 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
+	 * Records a single update error warning per table/column.
+	 *
+	 * @param string $table Table name.
+	 * @param string $col   Column name.
+	 * @return void
+	 */
+	private function record_update_error( $table, $col ) {
+		global $wpdb;
+
+		if ( empty( $this->update_error_columns[ $table ][ $col ] ) ) {
+			$this->update_error_columns[ $table ][ $col ] = true;
+			if ( $wpdb->last_error ) {
+				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+			} else {
+				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s'.", $col, $table ) );
+			}
+		}
+	}
+
+	/**
+	 * Returns the active mysqli connection thread ID, or 0 if unavailable.
+	 *
+	 * @return int
+	 */
+	private static function get_mysqli_thread_id() {
+		global $wpdb;
+
+		if ( ! isset( $wpdb->dbh ) || ! ( $wpdb->dbh instanceof \mysqli ) ) {
+			return 0;
+		}
+
+		return (int) $wpdb->dbh->thread_id;
+	}
+
+	/**
+	 * Replays a batch of updates row-by-row in autocommit mode after a transaction rollback or reconnect.
+	 *
+	 * @param string                                      $table  Table name.
+	 * @param string                                      $col    Column name.
+	 * @param array<int, array{0: array<string, mixed>, 1: mixed}> $batch Pending updates.
+	 * @return int Number of successfully applied updates.
+	 */
+	private function replay_updates_autocommit( $table, $col, array $batch ) {
+		global $wpdb;
+
+		$applied = 0;
+		foreach ( $batch as $item ) {
+			if ( ! empty( $this->update_error_columns[ $table ][ $col ] ) ) {
+				break;
+			}
+			$res = $wpdb->update( $table, array( $col => $item[1] ), $item[0] );
+			if ( false === $res ) {
+				$this->record_update_error( $table, $col );
+				continue;
+			}
+			++$applied;
+		}
+
+		return $applied;
+	}
+
+	/**
+	 * Commits an open transaction batch if the mysqli session is intact, or replays in autocommit mode on failure.
+	 *
+	 * @param string                                      $table        Table name.
+	 * @param string                                      $col          Column name.
+	 * @param array<int, array{0: array<string, mixed>, 1: mixed}> $batch Pending updates.
+	 * @param int                                         $tx_thread_id Expected mysqli thread ID.
+	 * @return int Number of committed updates.
+	 */
+	private function commit_or_replay_batch( $table, $col, array $batch, $tx_thread_id ) {
+		global $wpdb;
+
+		if ( empty( $batch ) ) {
+			$wpdb->query( 'COMMIT' );
+			return 0;
+		}
+
+		$current_thread_id = self::get_mysqli_thread_id();
+		if ( 0 !== $tx_thread_id && $current_thread_id !== $tx_thread_id ) {
+			return $this->replay_updates_autocommit( $table, $col, $batch );
+		}
+
+		$wpdb->last_error = '';
+		$committed        = $wpdb->query( 'COMMIT' );
+		if ( false === $committed || '' !== $wpdb->last_error ) {
+			$wpdb->query( 'ROLLBACK' );
+			return $this->replay_updates_autocommit( $table, $col, $batch );
+		}
+
+		return count( $batch );
+	}
+
+	/**
 	 * Checks whether it is safe to start a MySQL transaction for chunked updates
 	 * (mysqli driver active and session is in standard autocommit mode).
 	 *
@@ -1223,10 +1351,76 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
+	 * Checks whether a MySQL GRANT line grants ALL PRIVILEGES or TRIGGER on `*.*` or the target database.
+	 *
+	 * @param string $grant   Raw grant line from `SHOW GRANTS FOR CURRENT_USER()`.
+	 * @param string $db_name Active WordPress database name.
+	 * @return bool
+	 */
+	private static function grant_allows_trigger_visibility( $grant, $db_name ) {
+		if ( ! preg_match( '/^\s*GRANT\s+(.+?)\s+ON\s+(.+?)\s+TO\s+/i', $grant, $matches ) ) {
+			return false;
+		}
+
+		$has_priv = false;
+		foreach ( explode( ',', $matches[1] ) as $priv ) {
+			$priv = strtoupper( trim( $priv ) );
+			if ( 'ALL PRIVILEGES' === $priv || 'TRIGGER' === $priv ) {
+				$has_priv = true;
+				break;
+			}
+		}
+
+		if ( ! $has_priv ) {
+			return false;
+		}
+
+		$target = trim( $matches[2] );
+		if ( ! preg_match( '/^(?:`([^`]+)`|([^\s.`]+))\.(?:`([^`]+)`|([^\s.`]+))$/', $target, $target_matches ) ) {
+			return false;
+		}
+
+		$grant_db  = '' !== $target_matches[1] ? $target_matches[1] : $target_matches[2];
+		$grant_tbl = '' !== $target_matches[3] ? $target_matches[3] : ( isset( $target_matches[4] ) ? $target_matches[4] : '' );
+
+		if ( '*' !== $grant_tbl ) {
+			return false;
+		}
+
+		if ( '*' === $grant_db ) {
+			return true;
+		}
+
+		if ( '' === $db_name ) {
+			return false;
+		}
+
+		// Convert MySQL DB-level grant wildcards (% and _, respecting \_ and \% escapes) to a regex.
+		$regex = '/^';
+		$len   = strlen( $grant_db );
+		for ( $i = 0; $i < $len; $i++ ) {
+			$ch = $grant_db[ $i ];
+			if ( '\\' === $ch && ( $i + 1 ) < $len ) {
+				++$i;
+				$regex .= preg_quote( $grant_db[ $i ], '/' );
+			} elseif ( '%' === $ch ) {
+				$regex .= '.*';
+			} elseif ( '_' === $ch ) {
+				$regex .= '.';
+			} else {
+				$regex .= preg_quote( $ch, '/' );
+			}
+		}
+		$regex .= '$/i';
+
+		return 1 === preg_match( $regex, $db_name );
+	}
+
+	/**
 	 * Checks whether the given table has any database triggers defined.
 	 *
-	 * Verifies that the current DB user can observe triggers (`TRIGGER` or `ALL PRIVILEGES`)
-	 * before trusting an empty `SHOW TRIGGERS` result; otherwise falls back conservatively to true.
+	 * Verifies that the current DB user has `TRIGGER` or `ALL PRIVILEGES` on `*.*` or the active
+	 * WordPress database before trusting an empty `SHOW TRIGGERS` result; otherwise falls back conservatively to true.
 	 *
 	 * @param string $table Table name.
 	 * @return bool
@@ -1238,27 +1432,35 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return true;
 		}
 
-		static $can_see_triggers = null;
-		if ( null === $can_see_triggers ) {
-			$can_see_triggers = false;
+		$db_name = defined( 'DB_NAME' ) ? (string) DB_NAME : '';
+
+		static $can_see_triggers_by_db = array();
+		if ( ! array_key_exists( $db_name, $can_see_triggers_by_db ) ) {
+			$can_see          = false;
+			$prev_suppress    = $wpdb->suppress_errors( true );
 			$wpdb->last_error = '';
 			$grants           = $wpdb->get_col( 'SHOW GRANTS FOR CURRENT_USER()' );
+			$wpdb->suppress_errors( $prev_suppress );
+
 			if ( '' === $wpdb->last_error && is_array( $grants ) ) {
 				foreach ( $grants as $grant ) {
-					if ( is_string( $grant ) && ( false !== stripos( $grant, 'ALL PRIVILEGES' ) || false !== stripos( $grant, 'TRIGGER' ) ) ) {
-						$can_see_triggers = true;
+					if ( is_string( $grant ) && self::grant_allows_trigger_visibility( $grant, $db_name ) ) {
+						$can_see = true;
 						break;
 					}
 				}
 			}
+			$can_see_triggers_by_db[ $db_name ] = $can_see;
 		}
 
-		if ( ! $can_see_triggers ) {
+		if ( ! $can_see_triggers_by_db[ $db_name ] ) {
 			return true;
 		}
 
+		$prev_suppress    = $wpdb->suppress_errors( true );
 		$wpdb->last_error = '';
 		$triggers         = $wpdb->get_results( $wpdb->prepare( 'SHOW TRIGGERS LIKE %s', self::esc_like( $table ) ) );
+		$wpdb->suppress_errors( $prev_suppress );
 
 		if ( '' !== $wpdb->last_error || ! is_array( $triggers ) ) {
 			return true;
