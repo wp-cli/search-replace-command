@@ -1794,20 +1794,47 @@ Feature: Do global search/replace
       """
 
   @require-mysql
-  Scenario: Re-scan subsequent columns when a table has an UPDATE trigger
+  Scenario: Batch serialized replacements across multiple rows and scope trigger grant checks to DB_NAME
     Given a WP install
-    And I run `wp db query "CREATE TABLE wp_sr_trigger_test ( id INT UNSIGNED NOT NULL AUTO_INCREMENT, col_a TEXT, col_b TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
-    And I run `wp db query "CREATE TRIGGER trg_sr_inject BEFORE UPDATE ON wp_sr_trigger_test FOR EACH ROW BEGIN IF NEW.col_a <> OLD.col_a THEN SET NEW.col_b = 'from_trigger http://old.example/2'; END IF; END;"`
-    And I run `wp db query "INSERT INTO wp_sr_trigger_test (col_a, col_b) VALUES ('a:1:{s:3:\"url\";s:20:\"http://old.example/1\";}', 'untouched');"`
+    And I run `wp eval 'for ( $i = 1; $i <= 12; $i++ ) { update_option( "sr_batch_opt_" . $i, [ "url" => "http://batch.example/" . $i, "n" => $i ] ); }'`
 
-    When I run `wp search-replace http://old.example https://new.example wp_sr_trigger_test`
+    When I run `wp search-replace http://batch.example https://done.example wp_options`
     Then STDOUT should contain:
       """
-      Success: Made 2 replacements.
+      Success: Made 12 replacements.
       """
 
-    When I run `wp db query "SELECT col_b FROM wp_sr_trigger_test WHERE id=1;" --skip-column-names`
+    When I run `wp eval '$ok = 0; for ( $i = 1; $i <= 12; $i++ ) { $v = get_option( "sr_batch_opt_" . $i ); if ( isset( $v["url"] ) && $v["url"] === "https://done.example/" . $i ) { ++$ok; } } echo $ok;'`
     Then STDOUT should be:
       """
-      from_trigger https://new.example/2
+      12
+      """
+
+    And a check-grants.php file:
+      """php
+      <?php
+      $m = new ReflectionMethod( Search_Replace_Command::class, 'grant_allows_trigger_visibility' );
+      $m->setAccessible( true );
+      $cases = [
+          [ "GRANT ALL PRIVILEGES ON *.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT TRIGGER ON `app_db`.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'wt_cli_bench', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'other_db', false ],
+          [ "GRANT SELECT ON `trigger_db`.* TO 'u'@'localhost'", 'trigger_db', false ],
+          [ "REVOKE TRIGGER ON *.* FROM 'u'@'localhost'", 'app_db', false ],
+          [ "GRANT TRIGGER ON `app_db`.`wp_posts` TO 'u'@'localhost'", 'app_db', false ],
+      ];
+      $ok = 0;
+      foreach ( $cases as $c ) {
+          if ( $m->invoke( null, $c[0], $c[1] ) === $c[2] ) {
+              ++$ok;
+          }
+      }
+      echo $ok . '/' . count( $cases );
+      """
+
+    When I run `wp eval-file check-grants.php`
+    Then STDOUT should be:
+      """
+      7/7
       """
