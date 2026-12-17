@@ -912,11 +912,13 @@ class Search_Replace_Command extends WP_CLI_Command {
 						}
 
 						if ( $can_use_tx && $val_bytes <= $tx_max_row_bytes && ! $in_transaction ) {
-							$tx_thread_id = self::get_mysqli_thread_id();
-							if ( 0 !== $tx_thread_id && false !== $wpdb->query( 'START TRANSACTION' ) ) {
-								$in_transaction = true;
-							} else {
-								$tx_thread_id = 0;
+							if ( false !== $wpdb->query( 'START TRANSACTION' ) ) {
+								$tx_thread_id = self::get_mysqli_thread_id();
+								if ( 0 !== $tx_thread_id ) {
+									$in_transaction = true;
+								} else {
+									$wpdb->query( 'ROLLBACK' );
+								}
 							}
 						}
 
@@ -1321,6 +1323,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$wpdb->last_error = '';
 		$committed        = $wpdb->query( 'COMMIT' );
+		if ( 0 !== $tx_thread_id && self::get_mysqli_thread_id() !== $tx_thread_id ) {
+			// COMMIT reconnected onto a fresh session; the server rolled back the old transaction.
+			return $this->replay_updates_autocommit( $table, $col, $batch );
+		}
 		if ( false === $committed || '' !== $wpdb->last_error ) {
 			$wpdb->query( 'ROLLBACK' );
 			return $this->replay_updates_autocommit( $table, $col, $batch );
