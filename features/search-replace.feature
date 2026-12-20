@@ -1920,3 +1920,27 @@ Feature: Do global search/replace
       | a      | 1   | foo-bar |
       | b      | 1   | foo-bar |
       | b      | 2   | foo-bar |
+
+    # WordPress maps `ID` to `%d` in `$wpdb->field_types`; ENUM updates must still match by label, not index.
+    When I run `wp db query "CREATE TABLE wp_enum_upper_id_pk ( ID ENUM('10', '2', '1') NOT NULL, val TEXT, PRIMARY KEY (ID) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_upper_id_pk (ID, val) VALUES ('10', 'untouched'), ('1', 'foo-source');"`
+    And I run `wp search-replace 'foo' 'bar' wp_enum_upper_id_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT ID, val FROM wp_enum_upper_id_pk ORDER BY CONCAT(ID) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | ID | val        |
+      | 1  | bar-source |
+      | 10 | untouched  |
+
+    # Cross the 500-row chunk boundary so the keyset pagination cursor is exercised on an ENUM key.
+    When I run `wp db query "CREATE TABLE wp_enum_paged_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp eval 'global $wpdb; $values = array( "(\x27a\x27, 1, \x27foo\x27)", "(\x27a\x27, 2, \x27foo\x27)" ); for ( $i = 1; $i <= 499; $i++ ) { $values[] = "(\x27b\x27, {$i}, \x27foo\x27)"; } $wpdb->query( "INSERT INTO wp_enum_paged_pk (status, num, val) VALUES " . implode( ",", $values ) );'`
+    And I run `wp search-replace 'foo' 'foo-bar' wp_enum_paged_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 501 replacements.
+      """
