@@ -1775,3 +1775,97 @@ Feature: Do global search/replace
       """
       Plain other.example content
       """
+
+  @require-mysql
+  Scenario: Replace serialized values larger than the inline fetch threshold
+    Given a WP install
+    And I run `wp eval '$payload = [ "pad" => str_repeat( "x", 24576 ), "url" => "http://oversized.example/path" ]; update_option( "sr_oversized_opt", $payload );'`
+
+    When I run `wp search-replace http://oversized.example https://replaced.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval '$v = get_option( "sr_oversized_opt" ); echo strlen( $v["pad"] ) . ":" . $v["url"];'`
+    Then STDOUT should be:
+      """
+      24576:https://replaced.example/path
+      """
+
+  @require-mysql
+  Scenario: Batch serialized replacements across multiple rows and scope trigger grant checks to DB_NAME
+    Given a WP install
+    And I run `wp eval 'for ( $i = 1; $i <= 12; $i++ ) { update_option( "sr_batch_opt_" . $i, [ "url" => "http://batch.example/" . $i, "n" => $i ] ); }'`
+
+    When I run `wp search-replace http://batch.example https://done.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 12 replacements.
+      """
+
+    When I run `wp eval '$ok = 0; for ( $i = 1; $i <= 12; $i++ ) { $v = get_option( "sr_batch_opt_" . $i ); if ( isset( $v["url"] ) && $v["url"] === "https://done.example/" . $i ) { ++$ok; } } echo $ok;'`
+    Then STDOUT should be:
+      """
+      12
+      """
+
+    And a check-grants.php file:
+      """php
+      <?php
+      $m = new ReflectionMethod( Search_Replace_Command::class, 'grant_allows_trigger_visibility' );
+      $m->setAccessible( true );
+      $cases = [
+          [ "GRANT ALL PRIVILEGES ON *.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT TRIGGER ON `app_db`.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'wt_cli_bench', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'other_db', false ],
+          [ "GRANT SELECT ON `trigger_db`.* TO 'u'@'localhost'", 'trigger_db', false ],
+          [ "REVOKE TRIGGER ON *.* FROM 'u'@'localhost'", 'app_db', false ],
+          [ "GRANT TRIGGER ON `app_db`.`wp_posts` TO 'u'@'localhost'", 'app_db', false ],
+      ];
+      $ok = 0;
+      foreach ( $cases as $c ) {
+          if ( $m->invoke( null, $c[0], $c[1] ) === $c[2] ) {
+              ++$ok;
+          }
+      }
+      echo $ok . '/' . count( $cases );
+      """
+
+    When I run `wp eval-file check-grants.php`
+    Then STDOUT should be:
+      """
+      7/7
+      """
+
+    # Primary key named `__wp_cli_col_len` must never collide with inline column fetch results
+    When I run `wp eval 'global $wpdb; $wpdb->query( "CREATE TABLE wp_sr_pk_alias ( __wp_cli_col_len INT PRIMARY KEY, body TEXT ) ENGINE=InnoDB" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (1, \"foo\"), (3, \"safe\")" );'`
+    And I run `wp search-replace foo bar wp_sr_pk_alias --precise --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval 'global $wpdb; $rows = $wpdb->get_results( "SELECT __wp_cli_col_len, body FROM wp_sr_pk_alias ORDER BY __wp_cli_col_len", ARRAY_N ); echo $rows[0][0] . ":" . $rows[0][1] . "|" . $rows[1][0] . ":" . $rows[1][1];'`
+    Then STDOUT should be:
+      """
+      1:bar|3:safe
+      """
+
+    # Caller-owned active transaction must not be implicitly committed by batch transactions
+    When I run `wp eval 'global $wpdb; $wpdb->query( "START TRANSACTION" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (10, \"caller-uncommitted\")" ); WP_CLI::runcommand( "search-replace bar baz wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] ); $wpdb->query( "ROLLBACK" );'`
+    And I run `wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT COUNT(*) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 10" ) . ":" . $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" );'`
+    Then STDOUT should be:
+      """
+      0:bar
+      """
+
+    # completion_type=1 (CHAIN) must not leave a trailing oversized row uncommitted
+    When I run `wp eval 'global $wpdb; $wpdb->query( "UPDATE wp_sr_pk_alias SET body = \"chainold\" WHERE __wp_cli_col_len = 1" ); $wpdb->query( $wpdb->prepare( "UPDATE wp_sr_pk_alias SET body = %s WHERE __wp_cli_col_len = 3", "chainold-" . str_repeat( "x", 270000 ) ) );'`
+    And I run `wp eval 'global $wpdb; $wpdb->query( "SET SESSION completion_type = 1" ); WP_CLI::runcommand( "search-replace chainold chainnew wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] );'`
+    And I run `wp eval 'global $wpdb; $r1 = $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" ); $r3 = $wpdb->get_var( "SELECT LEFT(body, 9) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 3" ); echo $r1 . "|" . $r3;'`
+    Then STDOUT should be:
+      """
+      chainnew|chainnew-
+      """
