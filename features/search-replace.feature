@@ -1936,6 +1936,47 @@ Feature: Do global search/replace
       | 1  | bar-source |
       | 10 | untouched  |
 
+    # Oversized rows (> 16 KiB) and autocommit/CAS replay must also match ENUM keys by label, not index.
+    When I run `wp eval 'global $wpdb; $wpdb->update( "wp_enum_upper_id_pk", array( "val" => "bigfoo-" . str_repeat( "x", 20000 ) ), array( "ID" => "1" ), array( "%s" ), array( "%s" ) );'`
+    And I run `wp search-replace 'bigfoo' 'bigbar' wp_enum_upper_id_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT ID, LEFT(val, 9) AS prefix FROM wp_enum_upper_id_pk ORDER BY CONCAT(ID) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | ID | prefix    |
+      | 1  | bigbar-xx |
+      | 10 | untouched |
+
+    Given a check-enum-replay.php file:
+      """
+      <?php
+      global $wpdb;
+      $cmd    = new Search_Replace_Command();
+      $commit = new ReflectionMethod( Search_Replace_Command::class, 'commit_or_replay_batch' );
+      $replay = new ReflectionMethod( Search_Replace_Command::class, 'replay_updates_autocommit' );
+      if ( PHP_VERSION_ID < 80100 ) {
+          $commit->setAccessible( true );
+          $replay->setAccessible( true );
+      }
+      $batch    = array( array( array( 'ID' => '1' ), 'replayed-new', 'replayed-old' ) );
+      $enum_pks = array( 'ID' => 0 );
+      // A mismatched thread ID simulates a reconnect before COMMIT and replays in autocommit mode.
+      $replayed = $commit->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, -1, $enum_pks );
+      // A CAS replay when the row already holds the new value must verify label '1', not index 1 ('10').
+      $cas      = $replay->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, true, $enum_pks );
+      $row_one  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '1'" );
+      $row_ten  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '10'" );
+      echo "{$replayed}:{$cas}:{$row_one}:{$row_ten}";
+      """
+    When I run `wp eval-file check-enum-replay.php`
+    Then STDOUT should be:
+      """
+      1:1:replayed-new:untouched
+      """
+
     # Cross the 500-row chunk boundary so the keyset pagination cursor is exercised on an ENUM key.
     When I run `wp db query "CREATE TABLE wp_enum_paged_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
     And I run `wp eval 'global $wpdb; $values = array( "(\x27a\x27, 1, \x27foo\x27)", "(\x27a\x27, 2, \x27foo\x27)" ); for ( $i = 1; $i <= 499; $i++ ) { $values[] = "(\x27b\x27, {$i}, \x27foo\x27)"; } $wpdb->query( "INSERT INTO wp_enum_paged_pk (status, num, val) VALUES " . implode( ",", $values ) );'`
