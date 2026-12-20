@@ -194,6 +194,18 @@ Feature: Do global search/replace
       bar
       """
 
+  @require-sqlite
+  Scenario: Use SQL for plain columns and PHP for serialized data on SQLite
+    Given a WP install
+    And I run `wp post create --post_title=sqlite-search-target`
+    And I run `wp option add sr_serialized_match '{"value":"sqlite-search-target"}' --format=json`
+
+    When I run `wp search-replace sqlite-search-target replacement wp_posts wp_options --dry-run`
+    Then STDOUT should be a table containing rows:
+      | Table      | Column       | Replacements | Type |
+      | wp_posts   | post_title   | 1            | SQL  |
+      | wp_options | option_value | 1            | PHP  |
+
   @require-mysql
   Scenario: Quiet search/replace
     Given a WP install
@@ -245,6 +257,29 @@ Feature: Do global search/replace
       """
     And the return code should be 1
 
+  Scenario: A runtime PCRE error does not overwrite serialized data
+    Given a WP install
+    And a sr-3-repro.php file:
+      """
+      <?php
+      $replacer = new WP_CLI\SearchReplacer( 'old', 'new', false, true, 'u', chr( 1 ) );
+      $input    = serialize( array( 'url' => "https://old.example/\xC3\x28" ) );
+      echo $replacer->run( $input );
+      """
+    When I try `wp eval-file sr-3-repro.php`
+    Then STDERR should contain:
+      """
+      PREG_BAD_UTF8_ERROR (Malformed UTF-8 characters, possibly incorrectly encoded)
+      """
+    And STDOUT should contain:
+      """
+      s:22:"https://old.example/
+      """
+    And STDOUT should not contain:
+      """
+      N;
+      """
+
   @require-mysql
   Scenario: Search and replace within theme mods
     Given a WP install
@@ -275,6 +310,27 @@ Feature: Do global search/replace
     Then STDOUT should contain:
       """
         url	https://example.com/foo.jpg
+      """
+
+  Scenario: Search and replace updates byte counts in serialized strings
+    Given a WP install
+
+    When I run `wp post create --post_title='Serialized URL test' --porcelain`
+    Then save STDOUT as {POST_ID}
+
+    # The value is already serialized, so WordPress serializes it again and stores a string that starts with s:.
+    When I run `wp post meta add {POST_ID} _sr_demo_url 's:19:"https://old.example";'`
+    Then STDOUT should not be empty
+
+    When I run `wp search-replace 'https://old.example' 'https://much-longer.example' wp_postmeta --include-columns=meta_value`
+    Then STDOUT should be a table containing rows:
+      | Table       | Column     | Replacements | Type |
+      | wp_postmeta | meta_value | 1            | PHP  |
+
+    When I run `wp post meta get {POST_ID} _sr_demo_url`
+    Then STDOUT should be:
+      """
+      s:27:"https://much-longer.example";
       """
 
   @require-mysql
@@ -314,6 +370,51 @@ Feature: Do global search/replace
     Then STDOUT should contain:
       """
       http:\/\/example.com
+      """
+
+  @require-mysql
+  Scenario: Dry runs with logging count each matching row once
+    Given a WP install
+
+    When I run `wp post create --post_content='Plain: https://old.example Escaped: https:\/\/old.example' --porcelain`
+    Then save STDOUT as {POST_ID}
+
+    When I run `wp post create --post_content='https://old.example'`
+    And I run `wp post create --post_content='https:\/\/old.example'`
+
+    And I run `wp search-replace https://old.example https://new.example wp_posts --include-columns=post_content --dry-run --log=replace.log --before_context=0 --after_context=0`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column       | Replacements | Type |
+      | wp_posts | post_content | 3            | SQL  |
+    And the replace.log file should contain:
+      """
+      wp_posts.post_content:{POST_ID}
+      < https://old.example
+      > https://new.example
+      """
+    And the replace.log file should contain:
+      """
+      wp_posts.post_content:{POST_ID}
+      < https:\/\/old.example
+      > https:\/\/new.example
+      """
+
+    When I run `wp search-replace old.example new.example wp_posts --include-columns=post_content --dry-run --log=plain.log`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column       | Replacements | Type |
+      | wp_posts | post_content | 3            | SQL  |
+
+    # --verbose skips the column stats, so this covers the fallback count query.
+    When I run `wp search-replace https://old.example https://new.example wp_posts --include-columns=post_content --dry-run --log=verbose.log --verbose --format=count`
+    Then STDOUT should be:
+      """
+      3
+      """
+
+    When I run `wp search-replace old.example new.example wp_posts --include-columns=post_content --dry-run --log=plain-verbose.log --verbose --format=count`
+    Then STDOUT should be:
+      """
+      3
       """
 
   @require-mysql
@@ -1230,6 +1331,42 @@ Feature: Do global search/replace
       https://old.example.com/feed
       """
 
+  # Typed properties were added in PHP 7.4.
+  @require-php-7.4
+  Scenario: Search-replace keeps the serialized string around an inconvertible serialized object
+
+    Given a WP install
+    And a search-replace-wrapped-typed-object.php file:
+      """
+      <?php
+      class TypedCereal {
+          public int $count = 0;
+          public string $url = '';
+      }
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () {
+              return [ 'allowed_classes' => [ 'stdClass', 'TypedCereal' ] ];
+          }
+      );
+      // The string does not fit the int property, so unserialize() throws a TypeError.
+      $object   = 'O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}';
+      $replacer = new \WP_CLI\SearchReplacer( 'https://old.example', 'https://much-longer.example' );
+      echo $replacer->run( serialize( $object ) ), PHP_EOL;
+      echo $replacer->run( serialize( array( serialize( $object ), 'https://old.example' ) ) ), PHP_EOL;
+      """
+
+    When I try `wp eval-file search-replace-wrapped-typed-object.php`
+    Then STDERR should contain:
+      """
+      Warning: Skipping an inconvertible serialized object
+      """
+    And STDOUT should be:
+      """
+      s:82:"O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}";
+      a:2:{i:0;s:90:"s:82:"O:11:"TypedCereal":2:{s:5:"count";s:3:"abc";s:3:"url";s:19:"https://old.example";}";";i:1;s:27:"https://much-longer.example";}
+      """
+
   @require-mysql
   Scenario: The search_replace_unserialize_options hook allows overriding allowed_classes for unserialize
 
@@ -1637,6 +1774,100 @@ Feature: Do global search/replace
     Then STDOUT should be:
       """
       Plain other.example content
+      """
+
+  @require-mysql
+  Scenario: Replace serialized values larger than the inline fetch threshold
+    Given a WP install
+    And I run `wp eval '$payload = [ "pad" => str_repeat( "x", 24576 ), "url" => "http://oversized.example/path" ]; update_option( "sr_oversized_opt", $payload );'`
+
+    When I run `wp search-replace http://oversized.example https://replaced.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval '$v = get_option( "sr_oversized_opt" ); echo strlen( $v["pad"] ) . ":" . $v["url"];'`
+    Then STDOUT should be:
+      """
+      24576:https://replaced.example/path
+      """
+
+  @require-mysql
+  Scenario: Batch serialized replacements across multiple rows and scope trigger grant checks to DB_NAME
+    Given a WP install
+    And I run `wp eval 'for ( $i = 1; $i <= 12; $i++ ) { update_option( "sr_batch_opt_" . $i, [ "url" => "http://batch.example/" . $i, "n" => $i ] ); }'`
+
+    When I run `wp search-replace http://batch.example https://done.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 12 replacements.
+      """
+
+    When I run `wp eval '$ok = 0; for ( $i = 1; $i <= 12; $i++ ) { $v = get_option( "sr_batch_opt_" . $i ); if ( isset( $v["url"] ) && $v["url"] === "https://done.example/" . $i ) { ++$ok; } } echo $ok;'`
+    Then STDOUT should be:
+      """
+      12
+      """
+
+    And a check-grants.php file:
+      """php
+      <?php
+      $m = new ReflectionMethod( Search_Replace_Command::class, 'grant_allows_trigger_visibility' );
+      $m->setAccessible( true );
+      $cases = [
+          [ "GRANT ALL PRIVILEGES ON *.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT TRIGGER ON `app_db`.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'wt_cli_bench', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'other_db', false ],
+          [ "GRANT SELECT ON `trigger_db`.* TO 'u'@'localhost'", 'trigger_db', false ],
+          [ "REVOKE TRIGGER ON *.* FROM 'u'@'localhost'", 'app_db', false ],
+          [ "GRANT TRIGGER ON `app_db`.`wp_posts` TO 'u'@'localhost'", 'app_db', false ],
+      ];
+      $ok = 0;
+      foreach ( $cases as $c ) {
+          if ( $m->invoke( null, $c[0], $c[1] ) === $c[2] ) {
+              ++$ok;
+          }
+      }
+      echo $ok . '/' . count( $cases );
+      """
+
+    When I run `wp eval-file check-grants.php`
+    Then STDOUT should be:
+      """
+      7/7
+      """
+
+    # Primary key named `__wp_cli_col_len` must never collide with inline column fetch results
+    When I run `wp eval 'global $wpdb; $wpdb->query( "CREATE TABLE wp_sr_pk_alias ( __wp_cli_col_len INT PRIMARY KEY, body TEXT ) ENGINE=InnoDB" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (1, \"foo\"), (3, \"safe\")" );'`
+    And I run `wp search-replace foo bar wp_sr_pk_alias --precise --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval 'global $wpdb; $rows = $wpdb->get_results( "SELECT __wp_cli_col_len, body FROM wp_sr_pk_alias ORDER BY __wp_cli_col_len", ARRAY_N ); echo $rows[0][0] . ":" . $rows[0][1] . "|" . $rows[1][0] . ":" . $rows[1][1];'`
+    Then STDOUT should be:
+      """
+      1:bar|3:safe
+      """
+
+    # Caller-owned active transaction must not be implicitly committed by batch transactions
+    When I run `wp eval 'global $wpdb; $wpdb->query( "START TRANSACTION" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (10, \"caller-uncommitted\")" ); WP_CLI::runcommand( "search-replace bar baz wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] ); $wpdb->query( "ROLLBACK" );'`
+    And I run `wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT COUNT(*) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 10" ) . ":" . $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" );'`
+    Then STDOUT should be:
+      """
+      0:bar
+      """
+
+    # completion_type=1 (CHAIN) must not leave a trailing oversized row uncommitted
+    When I run `wp eval 'global $wpdb; $wpdb->query( "UPDATE wp_sr_pk_alias SET body = \"chainold\" WHERE __wp_cli_col_len = 1" ); $wpdb->query( $wpdb->prepare( "UPDATE wp_sr_pk_alias SET body = %s WHERE __wp_cli_col_len = 3", "chainold-" . str_repeat( "x", 270000 ) ) );'`
+    And I run `wp eval 'global $wpdb; $wpdb->query( "SET SESSION completion_type = 1" ); WP_CLI::runcommand( "search-replace chainold chainnew wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] );'`
+    And I run `wp eval 'global $wpdb; $r1 = $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" ); $r3 = $wpdb->get_var( "SELECT LEFT(body, 9) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 3" ); echo $r1 . "|" . $r3;'`
+    Then STDOUT should be:
+      """
+      chainnew|chainnew-
       """
 
   @require-mysql
