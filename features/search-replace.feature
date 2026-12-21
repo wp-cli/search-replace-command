@@ -1869,3 +1869,119 @@ Feature: Do global search/replace
       """
       chainnew|chainnew-
       """
+
+  @require-mysql
+  Scenario: Precise search and replace does not revisit rows when the primary key is an ENUM or SET column
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_enum_pk ( id ENUM('b', 'a') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_pk (id, val) VALUES ('b', 'foo'), ('a', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_enum_num_pk ( id ENUM('10', '2', '1') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_num_pk (id, val) VALUES ('10', 'foo'), ('2', 'foo'), ('1', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_set_pk ( id SET('a', 'b') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_set_pk (id, val) VALUES ('a', 'foo'), ('b', 'foo'), ('a,b', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_enum_composite_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_composite_pk (status, num, val) VALUES ('b', 1, 'foo'), ('b', 2, 'foo'), ('a', 1, 'foo');"`
+
+    When I run `wp search-replace 'foo' 'foo-bar' wp_enum_pk wp_enum_num_pk wp_set_pk wp_enum_composite_pk --all-tables-with-prefix --precise --dry-run`
+    Then STDOUT should contain:
+      """
+      Success: 11 replacements to be made.
+      """
+
+    When I run `wp search-replace 'foo' 'foo-bar' wp_enum_pk wp_enum_num_pk wp_set_pk wp_enum_composite_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 11 replacements.
+      """
+
+    When I run `wp db query "SELECT id, val FROM wp_enum_pk ORDER BY CONCAT(id) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id | val     |
+      | a  | foo-bar |
+      | b  | foo-bar |
+
+    When I run `wp db query "SELECT id, val FROM wp_enum_num_pk ORDER BY CONCAT(id) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id | val     |
+      | 1  | foo-bar |
+      | 10 | foo-bar |
+      | 2  | foo-bar |
+
+    When I run `wp db query "SELECT id, val FROM wp_set_pk ORDER BY CONCAT(id) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id  | val     |
+      | a   | foo-bar |
+      | a,b | foo-bar |
+      | b   | foo-bar |
+
+    When I run `wp db query "SELECT status, num, val FROM wp_enum_composite_pk ORDER BY CONCAT(status) ASC, num ASC;"`
+    Then STDOUT should be a table containing rows:
+      | status | num | val     |
+      | a      | 1   | foo-bar |
+      | b      | 1   | foo-bar |
+      | b      | 2   | foo-bar |
+
+    # WordPress maps `ID` to `%d` in `$wpdb->field_types`; ENUM updates must still match by label, not index.
+    When I run `wp db query "CREATE TABLE wp_enum_upper_id_pk ( ID ENUM('10', '2', '1') NOT NULL, val TEXT, PRIMARY KEY (ID) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_upper_id_pk (ID, val) VALUES ('10', 'untouched'), ('1', 'foo-source');"`
+    And I run `wp search-replace 'foo' 'bar' wp_enum_upper_id_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT ID, val FROM wp_enum_upper_id_pk ORDER BY CONCAT(ID) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | ID | val        |
+      | 1  | bar-source |
+      | 10 | untouched  |
+
+    # Oversized rows (> 16 KiB) and autocommit/CAS replay must also match ENUM keys by label, not index.
+    When I run `wp eval 'global $wpdb; $wpdb->update( "wp_enum_upper_id_pk", array( "val" => "bigfoo-" . str_repeat( "x", 20000 ) ), array( "ID" => "1" ), array( "%s" ), array( "%s" ) );'`
+    And I run `wp search-replace 'bigfoo' 'bigbar' wp_enum_upper_id_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT ID, LEFT(val, 9) AS prefix FROM wp_enum_upper_id_pk ORDER BY CONCAT(ID) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | ID | prefix    |
+      | 1  | bigbar-xx |
+      | 10 | untouched |
+
+    Given a check-enum-replay.php file:
+      """
+      <?php
+      global $wpdb;
+      $cmd    = new Search_Replace_Command();
+      $commit = new ReflectionMethod( Search_Replace_Command::class, 'commit_or_replay_batch' );
+      $replay = new ReflectionMethod( Search_Replace_Command::class, 'replay_updates_autocommit' );
+      if ( PHP_VERSION_ID < 80100 ) {
+          $commit->setAccessible( true );
+          $replay->setAccessible( true );
+      }
+      $batch    = array( array( array( 'ID' => '1' ), 'replayed-new', 'replayed-old' ) );
+      $enum_pks = array( 'ID' => 0 );
+      // A mismatched thread ID simulates a reconnect before COMMIT and replays in autocommit mode.
+      $replayed = $commit->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, -1, $enum_pks );
+      // A CAS replay when the row already holds the new value must verify label '1', not index 1 ('10').
+      $cas      = $replay->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, true, $enum_pks );
+      $row_one  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '1'" );
+      $row_ten  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '10'" );
+      echo "{$replayed}:{$cas}:{$row_one}:{$row_ten}";
+      """
+    When I run `wp eval-file check-enum-replay.php`
+    Then STDOUT should be:
+      """
+      1:1:replayed-new:untouched
+      """
+
+    # Cross the 500-row chunk boundary so the keyset pagination cursor is exercised on an ENUM key.
+    When I run `wp db query "CREATE TABLE wp_enum_paged_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp eval 'global $wpdb; $values = array( "(\x27a\x27, 1, \x27foo\x27)", "(\x27a\x27, 2, \x27foo\x27)" ); for ( $i = 1; $i <= 499; $i++ ) { $values[] = "(\x27b\x27, {$i}, \x27foo\x27)"; } $wpdb->query( "INSERT INTO wp_enum_paged_pk (status, num, val) VALUES " . implode( ",", $values ) );'`
+    And I run `wp search-replace 'foo' 'foo-bar' wp_enum_paged_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 501 replacements.
+      """
