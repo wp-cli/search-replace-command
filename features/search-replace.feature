@@ -257,6 +257,29 @@ Feature: Do global search/replace
       """
     And the return code should be 1
 
+  Scenario: A runtime PCRE error does not overwrite serialized data
+    Given a WP install
+    And a sr-3-repro.php file:
+      """
+      <?php
+      $replacer = new WP_CLI\SearchReplacer( 'old', 'new', false, true, 'u', chr( 1 ) );
+      $input    = serialize( array( 'url' => "https://old.example/\xC3\x28" ) );
+      echo $replacer->run( $input );
+      """
+    When I try `wp eval-file sr-3-repro.php`
+    Then STDERR should contain:
+      """
+      PREG_BAD_UTF8_ERROR (Malformed UTF-8 characters, possibly incorrectly encoded)
+      """
+    And STDOUT should contain:
+      """
+      s:22:"https://old.example/
+      """
+    And STDOUT should not contain:
+      """
+      N;
+      """
+
   @require-mysql
   Scenario: Search and replace within theme mods
     Given a WP install
@@ -1780,4 +1803,214 @@ Feature: Do global search/replace
     Then STDOUT should be:
       """
       Plain other.example content
+      """
+
+  @require-mysql
+  Scenario: Replace serialized values larger than the inline fetch threshold
+    Given a WP install
+    And I run `wp eval '$payload = [ "pad" => str_repeat( "x", 24576 ), "url" => "http://oversized.example/path" ]; update_option( "sr_oversized_opt", $payload );'`
+
+    When I run `wp search-replace http://oversized.example https://replaced.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval '$v = get_option( "sr_oversized_opt" ); echo strlen( $v["pad"] ) . ":" . $v["url"];'`
+    Then STDOUT should be:
+      """
+      24576:https://replaced.example/path
+      """
+
+  @require-mysql
+  Scenario: Batch serialized replacements across multiple rows and scope trigger grant checks to DB_NAME
+    Given a WP install
+    And I run `wp eval 'for ( $i = 1; $i <= 12; $i++ ) { update_option( "sr_batch_opt_" . $i, [ "url" => "http://batch.example/" . $i, "n" => $i ] ); }'`
+
+    When I run `wp search-replace http://batch.example https://done.example wp_options`
+    Then STDOUT should contain:
+      """
+      Success: Made 12 replacements.
+      """
+
+    When I run `wp eval '$ok = 0; for ( $i = 1; $i <= 12; $i++ ) { $v = get_option( "sr_batch_opt_" . $i ); if ( isset( $v["url"] ) && $v["url"] === "https://done.example/" . $i ) { ++$ok; } } echo $ok;'`
+    Then STDOUT should be:
+      """
+      12
+      """
+
+    And a check-grants.php file:
+      """php
+      <?php
+      $m = new ReflectionMethod( Search_Replace_Command::class, 'grant_allows_trigger_visibility' );
+      $m->setAccessible( true );
+      $cases = [
+          [ "GRANT ALL PRIVILEGES ON *.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT TRIGGER ON `app_db`.* TO 'u'@'localhost'", 'app_db', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'wt_cli_bench', true ],
+          [ "GRANT ALL PRIVILEGES ON `wt\\_%`.* TO 'u'@'localhost'", 'other_db', false ],
+          [ "GRANT SELECT ON `trigger_db`.* TO 'u'@'localhost'", 'trigger_db', false ],
+          [ "REVOKE TRIGGER ON *.* FROM 'u'@'localhost'", 'app_db', false ],
+          [ "GRANT TRIGGER ON `app_db`.`wp_posts` TO 'u'@'localhost'", 'app_db', false ],
+      ];
+      $ok = 0;
+      foreach ( $cases as $c ) {
+          if ( $m->invoke( null, $c[0], $c[1] ) === $c[2] ) {
+              ++$ok;
+          }
+      }
+      echo $ok . '/' . count( $cases );
+      """
+
+    When I run `wp eval-file check-grants.php`
+    Then STDOUT should be:
+      """
+      7/7
+      """
+
+    # Primary key named `__wp_cli_col_len` must never collide with inline column fetch results
+    When I run `wp eval 'global $wpdb; $wpdb->query( "CREATE TABLE wp_sr_pk_alias ( __wp_cli_col_len INT PRIMARY KEY, body TEXT ) ENGINE=InnoDB" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (1, \"foo\"), (3, \"safe\")" );'`
+    And I run `wp search-replace foo bar wp_sr_pk_alias --precise --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp eval 'global $wpdb; $rows = $wpdb->get_results( "SELECT __wp_cli_col_len, body FROM wp_sr_pk_alias ORDER BY __wp_cli_col_len", ARRAY_N ); echo $rows[0][0] . ":" . $rows[0][1] . "|" . $rows[1][0] . ":" . $rows[1][1];'`
+    Then STDOUT should be:
+      """
+      1:bar|3:safe
+      """
+
+    # Caller-owned active transaction must not be implicitly committed by batch transactions
+    When I run `wp eval 'global $wpdb; $wpdb->query( "START TRANSACTION" ); $wpdb->query( "INSERT INTO wp_sr_pk_alias VALUES (10, \"caller-uncommitted\")" ); WP_CLI::runcommand( "search-replace bar baz wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] ); $wpdb->query( "ROLLBACK" );'`
+    And I run `wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT COUNT(*) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 10" ) . ":" . $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" );'`
+    Then STDOUT should be:
+      """
+      0:bar
+      """
+
+    # completion_type=1 (CHAIN) must not leave a trailing oversized row uncommitted
+    When I run `wp eval 'global $wpdb; $wpdb->query( "UPDATE wp_sr_pk_alias SET body = \"chainold\" WHERE __wp_cli_col_len = 1" ); $wpdb->query( $wpdb->prepare( "UPDATE wp_sr_pk_alias SET body = %s WHERE __wp_cli_col_len = 3", "chainold-" . str_repeat( "x", 270000 ) ) );'`
+    And I run `wp eval 'global $wpdb; $wpdb->query( "SET SESSION completion_type = 1" ); WP_CLI::runcommand( "search-replace chainold chainnew wp_sr_pk_alias --precise --all-tables-with-prefix", [ "launch" => false ] );'`
+    And I run `wp eval 'global $wpdb; $r1 = $wpdb->get_var( "SELECT body FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 1" ); $r3 = $wpdb->get_var( "SELECT LEFT(body, 9) FROM wp_sr_pk_alias WHERE __wp_cli_col_len = 3" ); echo $r1 . "|" . $r3;'`
+    Then STDOUT should be:
+      """
+      chainnew|chainnew-
+      """
+
+  @require-mysql
+  Scenario: Precise search and replace does not revisit rows when the primary key is an ENUM or SET column
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_enum_pk ( id ENUM('b', 'a') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_pk (id, val) VALUES ('b', 'foo'), ('a', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_enum_num_pk ( id ENUM('10', '2', '1') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_num_pk (id, val) VALUES ('10', 'foo'), ('2', 'foo'), ('1', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_set_pk ( id SET('a', 'b') NOT NULL, val TEXT, PRIMARY KEY (id) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_set_pk (id, val) VALUES ('a', 'foo'), ('b', 'foo'), ('a,b', 'foo');"`
+    And I run `wp db query "CREATE TABLE wp_enum_composite_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_composite_pk (status, num, val) VALUES ('b', 1, 'foo'), ('b', 2, 'foo'), ('a', 1, 'foo');"`
+
+    When I run `wp search-replace 'foo' 'foo-bar' wp_enum_pk wp_enum_num_pk wp_set_pk wp_enum_composite_pk --all-tables-with-prefix --precise --dry-run`
+    Then STDOUT should contain:
+      """
+      Success: 11 replacements to be made.
+      """
+
+    When I run `wp search-replace 'foo' 'foo-bar' wp_enum_pk wp_enum_num_pk wp_set_pk wp_enum_composite_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 11 replacements.
+      """
+
+    When I run `wp db query "SELECT id, val FROM wp_enum_pk ORDER BY CONCAT(id) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id | val     |
+      | a  | foo-bar |
+      | b  | foo-bar |
+
+    When I run `wp db query "SELECT id, val FROM wp_enum_num_pk ORDER BY CONCAT(id) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id | val     |
+      | 1  | foo-bar |
+      | 10 | foo-bar |
+      | 2  | foo-bar |
+
+    When I run `wp db query "SELECT id, val FROM wp_set_pk ORDER BY CONCAT(id) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id  | val     |
+      | a   | foo-bar |
+      | a,b | foo-bar |
+      | b   | foo-bar |
+
+    When I run `wp db query "SELECT status, num, val FROM wp_enum_composite_pk ORDER BY CONCAT(status) ASC, num ASC;"`
+    Then STDOUT should be a table containing rows:
+      | status | num | val     |
+      | a      | 1   | foo-bar |
+      | b      | 1   | foo-bar |
+      | b      | 2   | foo-bar |
+
+    # WordPress maps `ID` to `%d` in `$wpdb->field_types`; ENUM updates must still match by label, not index.
+    When I run `wp db query "CREATE TABLE wp_enum_upper_id_pk ( ID ENUM('10', '2', '1') NOT NULL, val TEXT, PRIMARY KEY (ID) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_enum_upper_id_pk (ID, val) VALUES ('10', 'untouched'), ('1', 'foo-source');"`
+    And I run `wp search-replace 'foo' 'bar' wp_enum_upper_id_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT ID, val FROM wp_enum_upper_id_pk ORDER BY CONCAT(ID) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | ID | val        |
+      | 1  | bar-source |
+      | 10 | untouched  |
+
+    # Oversized rows (> 16 KiB) and autocommit/CAS replay must also match ENUM keys by label, not index.
+    When I run `wp eval 'global $wpdb; $wpdb->update( "wp_enum_upper_id_pk", array( "val" => "bigfoo-" . str_repeat( "x", 20000 ) ), array( "ID" => "1" ), array( "%s" ), array( "%s" ) );'`
+    And I run `wp search-replace 'bigfoo' 'bigbar' wp_enum_upper_id_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT ID, LEFT(val, 9) AS prefix FROM wp_enum_upper_id_pk ORDER BY CONCAT(ID) ASC;"`
+    Then STDOUT should be a table containing rows:
+      | ID | prefix    |
+      | 1  | bigbar-xx |
+      | 10 | untouched |
+
+    Given a check-enum-replay.php file:
+      """
+      <?php
+      global $wpdb;
+      $cmd    = new Search_Replace_Command();
+      $commit = new ReflectionMethod( Search_Replace_Command::class, 'commit_or_replay_batch' );
+      $replay = new ReflectionMethod( Search_Replace_Command::class, 'replay_updates_autocommit' );
+      if ( PHP_VERSION_ID < 80100 ) {
+          $commit->setAccessible( true );
+          $replay->setAccessible( true );
+      }
+      $batch    = array( array( array( 'ID' => '1' ), 'replayed-new', 'replayed-old' ) );
+      $enum_pks = array( 'ID' => 0 );
+      // A mismatched thread ID simulates a reconnect before COMMIT and replays in autocommit mode.
+      $replayed = $commit->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, -1, $enum_pks );
+      // A CAS replay when the row already holds the new value must verify label '1', not index 1 ('10').
+      $cas      = $replay->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, true, $enum_pks );
+      $row_one  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '1'" );
+      $row_ten  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '10'" );
+      echo "{$replayed}:{$cas}:{$row_one}:{$row_ten}";
+      """
+    When I run `wp eval-file check-enum-replay.php`
+    Then STDOUT should be:
+      """
+      1:1:replayed-new:untouched
+      """
+
+    # Cross the 500-row chunk boundary so the keyset pagination cursor is exercised on an ENUM key.
+    When I run `wp db query "CREATE TABLE wp_enum_paged_pk ( status ENUM('b', 'a') NOT NULL, num INT NOT NULL, val TEXT, PRIMARY KEY (status, num) ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp eval 'global $wpdb; $values = array( "(\x27a\x27, 1, \x27foo\x27)", "(\x27a\x27, 2, \x27foo\x27)" ); for ( $i = 1; $i <= 499; $i++ ) { $values[] = "(\x27b\x27, {$i}, \x27foo\x27)"; } $wpdb->query( "INSERT INTO wp_enum_paged_pk (status, num, val) VALUES " . implode( ",", $values ) );'`
+    And I run `wp search-replace 'foo' 'foo-bar' wp_enum_paged_pk --all-tables-with-prefix --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 501 replacements.
       """
