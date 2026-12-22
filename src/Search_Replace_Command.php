@@ -1310,7 +1310,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return 0;
 		}
 
-		return (int) $wpdb->dbh->thread_id;
+		return $wpdb->dbh->thread_id;
 	}
 
 	/**
@@ -1403,7 +1403,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$wpdb->last_error = '';
 		$committed        = $wpdb->query( 'COMMIT AND NO CHAIN NO RELEASE' );
-		$commit_errno     = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? (int) $wpdb->dbh->errno : 0;
+		$commit_errno     = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? $wpdb->dbh->errno : 0;
 		$reconnected      = ( 0 !== $tx_thread_id && self::get_mysqli_thread_id() !== $tx_thread_id );
 		$ambiguous        = $reconnected || in_array( $commit_errno, array( 2006, 2013 ), true );
 
