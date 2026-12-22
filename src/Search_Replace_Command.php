@@ -239,9 +239,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * <row-col-spec> format: <table>[,table]:[column,...]:quoted-SQL-condition
 	 * The conditions select the rows once per table, before any column is replaced, so a
 	 * replacement in a column that a condition refers to does not change the rows of the other columns.
-	 * To replace several columns of a table, the primary keys of the selected rows are held in a
-	 * temporary table, which needs the CREATE TEMPORARY TABLES privilege (and MySQL or MariaDB:
-	 * on SQLite, replace one column per run). The primary key columns of these tables are not replaced.
+	 * To replace several columns of a table (or a single column in PHP when a live run
+	 * spans multiple 500-row pages and uses a subquery or --callback), the primary keys of
+	 * the selected rows are held in a temporary table, which needs the CREATE TEMPORARY
+	 * TABLES privilege (and MySQL or MariaDB: on SQLite, replace one column per run).
+	 * The primary key columns of these tables are not replaced.
 	 * Cannot be combined with --export.
 	 *
 	 * [--revisions]
@@ -719,9 +721,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 					}
 
 					if ( $php_only || $this->regex || null !== $serial_row ) {
-						$type = 'PHP';
+						$type               = 'PHP';
+						$capture_where_keys = ! $this->dry_run && ! empty( $this->where[ $table ] ) && ! isset( $key_clauses[ $col ] );
 						// Nothing to replace in a column without matches.
-						$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $enum_set_primary_keys );
+						$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $enum_set_primary_keys, $capture_where_keys, $key_tables );
 					} else {
 						$type = 'SQL';
 						if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
@@ -945,9 +948,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @param string   $new                   The string to replace with.
 	 * @param string[] $additional_where      The additional WHERE clauses to apply.
 	 * @param string[] $enum_set_primary_keys The ENUM/SET primary keys of the table.
+	 * @param bool     $capture_where_keys    Whether to capture --where keys before updating if the first page is full.
+	 * @param string[] $key_tables            Temporary key tables owned by the caller for cleanup, by reference.
 	 * @return int The number of replacements made.
 	 */
-	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $additional_where, $enum_set_primary_keys = array() ) {
+	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $additional_where, $enum_set_primary_keys = array(), $capture_where_keys = false, &$key_tables = array() ) {
 		global $wpdb;
 
 		$count    = 0;
@@ -1000,6 +1005,24 @@ class Search_Replace_Command extends WP_CLI_Command {
 				}
 				break;
 			}
+
+			// On a live single-column --where run that fills the first page, capture
+			// the matching primary keys before modifying any row so writes cannot
+			// change which rows later pages select (for example via a subquery).
+			if ( $capture_where_keys ) {
+				$capture_where_keys = false;
+				if ( count( $rows ) === $limit ) {
+					list( $page_key_clauses, $page_key_tables ) = $this->create_where_key_tables( $table, $primary_keys, array( $col ), true );
+					if ( isset( $page_key_clauses[ $col ] ) ) {
+						$key_tables         = array_merge( $key_tables, $page_key_tables );
+						$base_key_condition = array( $page_key_clauses[ $col ] );
+						if ( ! $this->regex ) {
+							$base_key_condition[] = self::get_match_condition( $col, $old );
+						}
+					}
+				}
+			}
+
 			$in_transaction = false;
 			$tx_thread_id   = 0;
 			$tx_batch       = array();
@@ -2265,20 +2288,23 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * Stops with an error, before any column of the table is replaced, if a temporary table
 	 * cannot be created or populated.
 	 *
-	 * @param string   $table        The table name.
-	 * @param string[] $primary_keys The primary key columns.
-	 * @param string[] $columns      The columns to replace in.
+	 * @param string   $table          The table name.
+	 * @param string[] $primary_keys   The primary key columns.
+	 * @param string[] $columns        The columns to replace in.
+	 * @param bool     $for_pagination Whether this captures keys to keep a single-column
+	 *                                 PHP selection stable across pages.
 	 * @return array{0: array<string, string>, 1: string[]} The clause restricting each column with
 	 *                                                       --where conditions to the selected rows,
 	 *                                                       and the temporary tables to drop afterwards.
-	 *                                                       Both empty if a single column is replaced
+	 *                                                       Both empty if no temporary table is needed
 	 *                                                       or no --where applies.
 	 */
-	private function create_where_key_tables( $table, $primary_keys, $columns ) {
+	private function create_where_key_tables( $table, $primary_keys, $columns, $for_pagination = false ) {
 		global $wpdb;
 
-		// With a single column, no replacement can affect the rows the conditions select.
-		if ( empty( $this->where[ $table ] ) || count( $columns ) < 2 ) {
+		// For a single column, SQL updates run in one statement and PHP updates only
+		// capture keys when a live run may span multiple pages ($for_pagination).
+		if ( empty( $this->where[ $table ] ) || ( ! $for_pagination && count( $columns ) < 2 ) ) {
 			return array( array(), array() );
 		}
 
@@ -2294,7 +2320,33 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return array( array(), array() );
 		}
 
+		// For single-column pagination, keep the documented workaround working on SQLite
+		// and without CREATE TEMPORARY TABLES when the --where clauses contain no subquery
+		// and no --callback is set. On MySQL/MariaDB with the privilege, keys are still
+		// captured unconditionally so triggers and stored functions stay safe too.
+		$required = ! $for_pagination || false !== $this->callback;
+		if ( ! $required ) {
+			foreach ( $columns as $col ) {
+				$raw_clauses = array_merge(
+					$this->where[ $table ][ $col ] ?? [],
+					$this->where[ $table ]['*'] ?? []
+				);
+				foreach ( $raw_clauses as $raw_clause ) {
+					if ( self::has_unquoted_subquery( $raw_clause ) ) {
+						$required = true;
+						break 2;
+					}
+				}
+			}
+		}
+
 		if ( 'sqlite' === Utils\get_db_type() ) {
+			if ( ! $required ) {
+				return array( array(), array() );
+			}
+			if ( $for_pagination ) {
+				WP_CLI::error( sprintf( "Preserving the --where row selection across pages for table '%s' is not supported on SQLite.", $table ) );
+			}
 			WP_CLI::error( sprintf( "Replacing several columns of table '%s' with --where is not supported on SQLite. Replace one column per run instead, e.g. with --include-columns.", $table ) );
 		}
 
@@ -2334,10 +2386,18 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$error = $wpdb->last_error;
 			$wpdb->suppress_errors( $suppress_errors );
 			if ( $error ) {
-				self::drop_tables( array_merge( $key_tables, array( $key_table ) ) );
 				if ( false !== stripos( $error, 'denied' ) ) {
+					if ( ! $required ) {
+						self::drop_tables( $key_tables );
+						return array( array(), array() );
+					}
+					self::drop_tables( array_merge( $key_tables, array( $key_table ) ) );
+					if ( $for_pagination ) {
+						WP_CLI::error( sprintf( "Could not create a temporary table to hold the rows of table '%s' that --where matches: %s Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.", $table, $error ) );
+					}
 					WP_CLI::error( sprintf( "Could not create a temporary table to hold the rows of table '%s' that --where matches: %s Replacing several columns of a table with --where needs the CREATE TEMPORARY TABLES privilege; without it, replace one column per run, e.g. with --include-columns.", $table, $error ) );
 				}
+				self::drop_tables( array_merge( $key_tables, array( $key_table ) ) );
 				WP_CLI::error( sprintf( "Could not select the rows of table '%s' that --where matches: %s", $table, $error ) );
 			}
 			$key_tables[] = $key_table;
@@ -2348,6 +2408,39 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		return array( $key_clauses, $key_tables );
+	}
+
+	/**
+	 * Checks whether a SQL condition contains a SELECT keyword outside quoted literals.
+	 *
+	 * @param string $sql The SQL condition.
+	 * @return bool Whether an unquoted SELECT keyword is present.
+	 */
+	private static function has_unquoted_subquery( $sql ) {
+		$unquoted = '';
+		$quote    = null;
+		$length   = strlen( $sql );
+		for ( $i = 0; $i < $length; $i++ ) {
+			$char = $sql[ $i ];
+			if ( null !== $quote ) {
+				if ( '\\' === $char && '`' !== $quote && $i + 1 < $length ) {
+					++$i;
+					continue;
+				}
+				if ( $char === $quote ) {
+					$quote = null;
+				}
+				continue;
+			}
+			if ( "'" === $char || '"' === $char || '`' === $char ) {
+				$quote     = $char;
+				$unquoted .= ' ';
+				continue;
+			}
+			$unquoted .= $char;
+		}
+
+		return 1 === preg_match( '/\bSELECT\b/i', $unquoted );
 	}
 
 	/**

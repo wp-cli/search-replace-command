@@ -931,3 +931,132 @@ Feature: Test search-replace --where option
       """
       Post foo
       """
+
+  @require-mysql
+  Scenario: Single-column where selection is preserved across PHP pages
+    Given a WP install
+    And a setup-where-pages.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->query( 'CREATE TABLE wp_items ( id INT NOT NULL PRIMARY KEY, body TEXT )' );
+      $values = array();
+      for ( $i = 1; $i <= 505; $i++ ) {
+        $values[] = "({$i}, 'foo')";
+      }
+      $wpdb->query( 'INSERT INTO wp_items (id, body) VALUES ' . implode( ',', $values ) );
+      """
+    And I run `wp eval-file setup-where-pages.php`
+
+    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:(SELECT COUNT(*) FROM wp_items WHERE body='foo')=505" --dry-run --format=count`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:(SELECT COUNT(*) FROM wp_items WHERE body='foo')=505" --format=count`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'bar'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+  @require-mysql
+  Scenario: Single-column multi-page where without temporary table privilege rejects subqueries and allows row-local predicates
+    Given a WP install
+    And a wp-content/mu-plugins/deny-temporary-tables.php file:
+      """
+      <?php
+      add_filter(
+        'query',
+        function ( $query ) {
+          return preg_replace( '/^CREATE TEMPORARY TABLE /', 'CREATE TEMPORARY TABLE information_schema.', $query );
+        }
+      );
+      """
+    And a setup-where-pages.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->query( 'CREATE TABLE wp_items ( id INT NOT NULL PRIMARY KEY, body TEXT )' );
+      $values = array();
+      for ( $i = 1; $i <= 505; $i++ ) {
+        $values[] = "({$i}, 'foo')";
+      }
+      $wpdb->query( 'INSERT INTO wp_items (id, body) VALUES ' . implode( ',', $values ) );
+      """
+    And I run `wp eval-file setup-where-pages.php`
+
+    When I try `wp search-replace foo bar --precise --all-tables --where="wp_items:body:(SELECT COUNT(*) FROM wp_items WHERE body='foo')=505"`
+    Then STDERR should contain:
+      """
+      Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.
+      """
+    And the return code should be 1
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'foo'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:body != 'it\'s SELECT'" --format=count`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'bar'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+  @require-sqlite
+  Scenario: Single-column multi-page where on SQLite rejects subqueries and allows row-local predicates
+    Given a WP install
+    And a setup-where-pages.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->query( 'CREATE TABLE wp_items ( id INT NOT NULL PRIMARY KEY, body TEXT )' );
+      for ( $start = 1; $start <= 505; $start += 100 ) {
+        $values = array();
+        $end    = min( $start + 99, 505 );
+        for ( $i = $start; $i <= $end; $i++ ) {
+          $values[] = "({$i}, 'foo')";
+        }
+        $wpdb->query( 'INSERT INTO wp_items (id, body) VALUES ' . implode( ',', $values ) );
+      }
+      """
+    And I run `wp eval-file setup-where-pages.php`
+
+    When I try `wp search-replace foo bar --precise --all-tables --where="wp_items:body:(SELECT COUNT(*) FROM wp_items WHERE body='foo')=505"`
+    Then STDERR should contain:
+      """
+      Error: Preserving the --where row selection across pages for table 'wp_items' is not supported on SQLite.
+      """
+    And the return code should be 1
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'foo'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:id > 0" --format=count`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'bar'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
