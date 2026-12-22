@@ -264,13 +264,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * : Prints rows to the console as they're updated.
 	 *
 	 * [--callback=<user-function>]
-	 * : Runs a user-specified function on each string that contains <old> (or matches it, with --regex). The callback is called as follows:
+	 * : Runs a user-specified function on each string that contains <old> (or its JSON-encoded form, or matches it with --regex). The callback is called as follows:
 	 *   call_user_func( 'callback', $data, $new, $search_regex, $opts )
 	 *   * $data is the whole string that contains the match
 	 *   * $new is the replacement string
 	 *   * $search_regex is the regex pattern (if applicable, null otherwise)
 	 *   * $opts is an array with the 'table', the 'col' and the row's primary 'key' values.
-	 * The callback must return the new string.
+	 * The callback must return the new string. Cannot be combined with a finite --regex-limit.
+	 * Note that the callback also runs during --dry-run and --export, so it should avoid
+	 * side effects and should not write to STDOUT when exporting to STDOUT.
 	 *
 	 * [--regex]
 	 * : Runs the search using a regular expression (without delimiters).
@@ -284,6 +286,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 *
 	 * [--regex-limit=<regex-limit>]
 	 * : The maximum possible replacements for the regex per row (or per unserialized data bit per row). Defaults to -1 (no limit).
+	 * A finite limit cannot be combined with --callback.
 	 *
 	 * [--format=<format>]
 	 * : Render output in a particular format.
@@ -407,7 +410,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 		}
 
-		$regex_limit = Utils\get_flag_value( $assoc_args, 'regex-limit' );
+		$this->regex_limit = -1;
+		$regex_limit       = Utils\get_flag_value( $assoc_args, 'regex-limit' );
 		if ( null !== $regex_limit ) {
 			if ( ! preg_match( '/^(?:[0-9]+|-1)$/', $regex_limit ) || 0 === (int) $regex_limit ) {
 				WP_CLI::error( '`--regex-limit` expects a non-zero positive integer or -1.' );
@@ -459,6 +463,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 			if ( isset( $assoc_args['precise'] ) && ! $php_only ) {
 				WP_CLI::error( 'PHP is required to execute a callback function. --no-precise cannot be set.' );
+			}
+			if ( $this->regex && -1 !== $this->regex_limit ) {
+				WP_CLI::error( 'You cannot supply a finite --regex-limit together with --callback.' );
 			}
 			$php_only = true;
 		}
@@ -663,86 +670,86 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 			list( $key_clauses, $key_tables ) = $this->create_where_key_tables( $table, $primary_keys, $columns );
 
-			foreach ( $columns as $i => $col ) {
+			try {
+				foreach ( $columns as $i => $col ) {
 
-				// With the rows selected up front, restrict the column to those rows only.
-				$clauses = isset( $key_clauses[ $col ] ) ? array( $key_clauses[ $col ] ) : $this->get_clauses( $table, $col );
+					// With the rows selected up front, restrict the column to those rows only.
+					$clauses = isset( $key_clauses[ $col ] ) ? array( $key_clauses[ $col ] ) : $this->get_clauses( $table, $col );
 
-				if ( $this->verbose && 'count' !== $this->format ) {
-					$this->start_time = microtime( true );
-					WP_CLI::log( sprintf( 'Checking: %s.%s', $table, $col ) );
-				}
-
-				// A write to one column can change others in the same table, through a trigger.
-				// Only re-scan the remaining columns when the table actually has triggers.
-				if ( $stats_outdated && null !== $column_stats ) {
-					if ( null === $has_triggers ) {
-						$has_triggers = self::table_has_triggers( $table );
+					if ( $this->verbose && 'count' !== $this->format ) {
+						$this->start_time = microtime( true );
+						WP_CLI::log( sprintf( 'Checking: %s.%s', $table, $col ) );
 					}
-					if ( $has_triggers ) {
-						$column_stats = self::get_column_stats( $table, array_slice( $columns, $i ), $old );
+
+					// A write to one column can change others in the same table, through a trigger.
+					// Only re-scan the remaining columns when the table actually has triggers.
+					if ( $stats_outdated && null !== $column_stats ) {
+						if ( null === $has_triggers ) {
+							$has_triggers = self::table_has_triggers( $table );
+						}
+						if ( $has_triggers ) {
+							$column_stats = self::get_column_stats( $table, array_slice( $columns, $i ), $old );
+						}
+						$stats_outdated = false;
 					}
-					$stats_outdated = false;
-				}
 
-				$serial_row = false;
-				$stats      = null !== $column_stats && isset( $column_stats[ $col ] ) ? $column_stats[ $col ] : null;
+					$serial_row = false;
+					$stats      = null !== $column_stats && isset( $column_stats[ $col ] ) ? $column_stats[ $col ] : null;
 
-				if ( null !== $stats ) {
-					if ( ! $php_only && ! $this->regex && $stats['serialized'] ) {
-						$serial_row = true;
+					if ( null !== $stats ) {
+						if ( ! $php_only && ! $this->regex && $stats['serialized'] ) {
+							$serial_row = true;
+						} elseif ( ! $php_only && ! $this->regex ) {
+							$serial_row = null;
+						}
 					} elseif ( ! $php_only && ! $this->regex ) {
-						$serial_row = null;
+						$col_sql          = self::esc_sql_ident( $col );
+						$wpdb->last_error = '';
+
+						$where = $clauses ? ' AND ' . implode( ' AND ', $clauses ) : '';
+						// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
+						$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiOs]:[1-9]' $where LIMIT 1" );
+
+						// When the regex triggers an error, we should fall back to PHP
+						if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
+							$serial_row = true;
+						} elseif ( $clauses && $wpdb->last_error ) {
+							WP_CLI::error( sprintf( "Error selecting the rows of column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+						}
 					}
-				} elseif ( ! $php_only && ! $this->regex ) {
-					$col_sql          = self::esc_sql_ident( $col );
-					$wpdb->last_error = '';
 
-					$where = $clauses ? ' AND ' . implode( ' AND ', $clauses ) : '';
-					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiOs]:[1-9]' $where LIMIT 1" );
-
-					// When the regex triggers an error, we should fall back to PHP
-					if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
-						$serial_row = true;
-					} elseif ( $clauses && $wpdb->last_error ) {
-						$error = $wpdb->last_error;
-						self::drop_tables( $key_tables );
-						WP_CLI::error( sprintf( "Error selecting the rows of column '%s' in table '%s': %s", $col, $table, $error ) );
-					}
-				}
-
-				if ( $php_only || $this->regex || null !== $serial_row ) {
-					$type = 'PHP';
-					// Nothing to replace in a column without matches.
-					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $enum_set_primary_keys );
-				} else {
-					$type = 'SQL';
-					if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
-						// The dry run count is the number of matching rows, which is already known.
-						$count = $stats['matches'];
+					if ( $php_only || $this->regex || null !== $serial_row ) {
+						$type = 'PHP';
+						// Nothing to replace in a column without matches.
+						$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $enum_set_primary_keys );
 					} else {
-						$count = $this->sql_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $stats['matches'] ?? null );
+						$type = 'SQL';
+						if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
+							// The dry run count is the number of matching rows, which is already known.
+							$count = $stats['matches'];
+						} else {
+							$count = $this->sql_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $stats['matches'] ?? null );
+						}
 					}
-				}
 
-				if ( $this->verbose && 'table' === $this->format ) {
-					$time = round( microtime( true ) - $this->start_time, 3 );
-					WP_CLI::log( sprintf( '%d rows affected using %s (in %ss).', $count, $type, $time ) );
-				}
+					if ( $this->verbose && 'table' === $this->format ) {
+						$time = round( microtime( true ) - $this->start_time, 3 );
+						WP_CLI::log( sprintf( '%d rows affected using %s (in %ss).', $count, $type, $time ) );
+					}
 
-				if ( $count && ! $this->dry_run && ! $this->export_handle ) {
-					$stats_outdated = true;
-				}
+					if ( $count && ! $this->dry_run && ! $this->export_handle ) {
+						$stats_outdated = true;
+					}
 
-				if ( $this->report && ( $count || ! $this->report_changed_only ) ) {
-					$report[] = array( $table, $col, $count, $type );
-				}
+					if ( $this->report && ( $count || ! $this->report_changed_only ) ) {
+						$report[] = array( $table, $col, $count, $type );
+					}
 
-				$total += $count;
+					$total += $count;
+				}
+			} finally {
+				self::drop_tables( $key_tables );
 			}
-
-			self::drop_tables( $key_tables );
 		}
 
 		if ( $this->export_handle && $stdout_handle !== $this->export_handle ) {

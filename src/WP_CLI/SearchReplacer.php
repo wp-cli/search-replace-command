@@ -113,6 +113,9 @@ class SearchReplacer {
 		$this->regex_limit     = $regex_limit;
 		$this->logging         = $logging;
 		$this->callback        = $callback;
+		if ( $this->regex && $this->callback && (int) $this->regex_limit >= 0 ) {
+			\WP_CLI::error( 'You cannot supply a finite --regex-limit together with --callback.' );
+		}
 		$this->clear_log_data();
 
 		// Compute JSON-encoded versions (stripping outer quotes) for handling raw JSON values in the database.
@@ -290,7 +293,9 @@ class SearchReplacer {
 						$result = $data;
 					}
 				} elseif ( $this->callback ) {
-					if ( strpos( $data, $this->from ) !== false ) {
+					$matched = false !== strpos( $data, $this->from )
+						|| ( $this->from_json !== $this->from && false !== strpos( $data, $this->from_json ) );
+					if ( $matched ) {
 						$result = $this->invoke_callback( $data, null, $opts );
 					} else {
 						// We can skip calling the function here. It must still be set so we don't remove text.

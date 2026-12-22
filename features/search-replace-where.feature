@@ -803,28 +803,12 @@ Feature: Test search-replace --where option
       Success: Made 1 replacement.
       """
 
-    When I run `wp post get {POST1_ID} --field=title`
+    # Read directly from the database: search-replace doesn't flush a persistent object cache.
+    When I run `wp db query "SELECT CONCAT_WS('|', post_title, post_content) FROM wp_posts WHERE ID IN ({POST1_ID}, {POST2_ID}) ORDER BY ID" --skip-column-names`
     Then STDOUT should be:
       """
-      Title1 bar
-      """
-
-    When I run `wp post get {POST1_ID} --field=content`
-    Then STDOUT should be:
-      """
-      Content1 foo
-      """
-
-    When I run `wp post get {POST2_ID} --field=title`
-    Then STDOUT should be:
-      """
-      Title2 foo
-      """
-
-    When I run `wp post get {POST2_ID} --field=content`
-    Then STDOUT should be:
-      """
-      Content2 foo
+      Title1 bar|Content1 foo
+      Title2 foo|Content2 foo
       """
 
     # --include-columns restricts multi-column and multi-table --where specifications.
@@ -834,19 +818,13 @@ Feature: Test search-replace --where option
       Success: Made 1 replacement.
       """
 
-    When I run `wp post get {POST2_ID} --field=title`
+    When I run `wp db query "SELECT CONCAT_WS('|', post_title, post_content) FROM wp_posts WHERE ID = {POST2_ID}" --skip-column-names`
     Then STDOUT should be:
       """
-      Title2 baz
+      Title2 baz|Content2 foo
       """
 
-    When I run `wp post get {POST2_ID} --field=content`
-    Then STDOUT should be:
-      """
-      Content2 foo
-      """
-
-    When I run `wp option get test_where_opt`
+    When I run `wp db query "SELECT option_value FROM wp_options WHERE option_name = 'test_where_opt'" --skip-column-names`
     Then STDOUT should be:
       """
       Option foo

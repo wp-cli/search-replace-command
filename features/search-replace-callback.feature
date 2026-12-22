@@ -533,3 +533,161 @@ Feature: Test search-replace --callback option
       O:8:"stdClass":2:{s:5:"first";s:7:"cbtok 1";s:6:"second";s:7:"cbtok 2";}
       cbtok 3
       """
+
+  @require-mysql
+  Scenario: Callback cannot be combined with a finite --regex-limit
+    Given a WP install
+    And a callback-regex-limit.php file:
+      """
+      <?php
+      function regex_limit_callback( $data, $replacement, $search_regex ) {
+        return preg_replace( $search_regex, $replacement, $data );
+      }
+      """
+    And I run `wp post create --post_title='foo foo' --porcelain`
+    And save STDOUT as {POST_ID}
+
+    When I try `wp search-replace 'foo' 'bar' wp_posts --include-columns=post_title --regex --regex-limit=1 --callback='regex_limit_callback' --require=callback-regex-limit.php`
+    Then STDERR should be:
+      """
+      Error: You cannot supply a finite --regex-limit together with --callback.
+      """
+    And the return code should be 1
+
+    When I try `wp eval "new \WP_CLI\SearchReplacer( 'foo', 'bar', false, true, '', '/', false, 1, 'regex_limit_callback' );" --require=callback-regex-limit.php`
+    Then STDERR should be:
+      """
+      Error: You cannot supply a finite --regex-limit together with --callback.
+      """
+    And the return code should be 1
+
+    When I run `wp db query "SELECT post_title FROM wp_posts WHERE ID = {POST_ID}" --skip-column-names`
+    Then STDOUT should be:
+      """
+      foo foo
+      """
+
+    When I run `wp search-replace 'foo' 'bar' wp_posts --include-columns=post_title --regex --regex-limit=-1 --callback='regex_limit_callback' --require=callback-regex-limit.php`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp db query "SELECT post_title FROM wp_posts WHERE ID = {POST_ID}" --skip-column-names`
+    Then STDOUT should be:
+      """
+      bar bar
+      """
+
+  @require-mysql
+  Scenario: Callback is invoked once for JSON-encoded matches
+    Given a WP install
+    And a setup-callback-json.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->insert( $wpdb->options, array( 'option_name' => 'cb_json_only', 'option_value' => '{"src":"https:\/\/old.example.test\/a"}', 'autoload' => 'no' ) );
+      $wpdb->insert( $wpdb->options, array( 'option_name' => 'cb_json_both', 'option_value' => 'https://old.example.test/b {"src":"https:\/\/old.example.test\/b"}', 'autoload' => 'no' ) );
+      """
+    And a callback-json.php file:
+      """
+      <?php
+      function json_callback( $data, $replacement, $search_regex, $opts ) {
+        file_put_contents( ABSPATH . 'json-cb-calls.log', $opts['key']['option_id'] . "\n", FILE_APPEND );
+        $data = str_replace( 'https://old.example.test', $replacement, $data );
+        return str_replace( 'https:\/\/old.example.test', str_replace( '/', '\/', $replacement ), $data );
+      }
+      """
+    And a check-callback-json.php file:
+      """
+      <?php
+      global $wpdb;
+      $calls = file( ABSPATH . 'json-cb-calls.log', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES );
+      echo 'calls:', count( $calls ), '|unique:', count( array_unique( $calls ) ), "\n";
+      foreach ( array( 'cb_json_only', 'cb_json_both' ) as $name ) {
+        echo $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) ), "\n";
+      }
+      """
+    And I run `wp eval-file setup-callback-json.php`
+
+    When I run `wp search-replace 'https://old.example.test' 'https://new.example.test' wp_options --include-columns=option_value --callback='json_callback' --require=callback-json.php`
+    Then STDOUT should contain:
+      """
+      Success: Made 2 replacements.
+      """
+
+    When I run `wp eval-file check-callback-json.php`
+    Then STDOUT should be:
+      """
+      calls:2|unique:2
+      {"src":"https:\/\/new.example.test\/a"}
+      https://new.example.test/b {"src":"https:\/\/new.example.test\/b"}
+      """
+
+  @require-mysql
+  Scenario: Temporary where tables are dropped when a callback aborts in-process
+    Given a WP install
+    And a callback-drop-temp.php file:
+      """
+      <?php
+      global $wpdb, $created_tables, $dropped_tables;
+      $created_tables = array();
+      $dropped_tables = array();
+
+      add_filter(
+        'query',
+        function ( $query ) {
+          global $created_tables, $dropped_tables;
+          if ( preg_match( '/^CREATE TEMPORARY TABLE `([^`]+)`/', $query, $m ) ) {
+            $created_tables[] = $m[1];
+          } elseif ( preg_match( '/^DROP TEMPORARY TABLE IF EXISTS `([^`]+)`/', $query, $m ) ) {
+            $dropped_tables[] = $m[1];
+          }
+          return $query;
+        }
+      );
+
+      function abort_false_callback() {
+        return false;
+      }
+      function abort_throw_callback() {
+        throw new Exception( 'abort in-process' );
+      }
+
+      $post_id = wp_insert_post(
+        array(
+          'post_title'   => 'Title cbtmp',
+          'post_content' => 'Content cbtmp',
+          'post_status'  => 'publish',
+        )
+      );
+
+      $res = WP_CLI::runcommand(
+        "search-replace 'cbtmp' 'done' --where='posts:post_title,post_content:ID={$post_id}' --callback='abort_false_callback'",
+        array(
+          'launch'     => false,
+          'exit_error' => false,
+          'return'     => 'all',
+        )
+      );
+      echo 'false:', $res->return_code, '|', count( $created_tables ), '|', ( $created_tables === $dropped_tables ? 'dropped' : 'leaked' ), "\n";
+
+      $created_tables = array();
+      $dropped_tables = array();
+      $res            = WP_CLI::runcommand(
+        "search-replace 'cbtmp' 'done' --where='posts:post_title,post_content:ID={$post_id}' --callback='abort_throw_callback'",
+        array(
+          'launch'     => false,
+          'exit_error' => false,
+          'return'     => 'all',
+        )
+      );
+      echo 'throw:', $res->return_code, '|', $res->stderr, '|', count( $created_tables ), '|', ( $created_tables === $dropped_tables ? 'dropped' : 'leaked' ), "\n";
+      """
+
+    When I run `wp eval-file callback-drop-temp.php`
+    Then STDOUT should be:
+      """
+      false:1|1|dropped
+      throw:1|Error: Exception: abort in-process|1|dropped
+      """
