@@ -3206,11 +3206,58 @@ Feature: Do global search/replace
           'i:08;'                                         => 3,
           'a:2:{s:3:"old";i:08;s:9:"newlonger";i:2;}'     => 4,
           'a:1:{i:0;s:3:"old";}'                          => 5,
+          'S:3:"\6f\6c\64";'                              => 6,
       );
       $output   = unserialize( $replacer->run( serialize( $input ) ) );
       foreach ( $output as $key => $value ) {
           echo $key, ' => ', $value, "\n";
       }
+
+      // Unmatched, truncated, overflowing, and trailing-byte keys across all
+      // serialize() token types must be preserved verbatim.
+      $unchanged_keys = array(
+          'N',
+          'N;',
+          'N;tail',
+          'b:0;tail',
+          'd:1.5;tail',
+          'i:;',
+          'x:1;',
+          's:x',
+          's:99:"x";',
+          's:1:"xx";',
+          'E:5:"Foo:A";tail',
+          'S:x',
+          'S:99:"x";',
+          'S:3:"\61bc";tail',
+          'S:2:"\ga";',
+          'S:4:"\61\62"',
+          'S:1:"xx";',
+          'a:x',
+          'a:0:{}',
+          'a:0:{}tail',
+          'a:0:{x',
+          'a:99:{}',
+          'a:1:{i:0;}',
+          'a:1:{i:0;N;}',
+          'a:1:{i:0;Nx}',
+          'a:1:{i:0;ix}',
+          'a:1:{i:0;i:1;x',
+          'O:x',
+          'O:99:"x":0:{}',
+          'O:8:"stdClass"x',
+          'O:8:"stdClass":x',
+          'O:8:"stdClass":0:{}',
+          'O:8:"stdClass":0:{}tail',
+          'O:8:"stdClass":0:{x',
+          'O:8:"stdClass":99:{}',
+          'O:8:"stdClass":1:{s:1:"k";i:1;}tail',
+          'C:11:"ArrayObject":3:{xyz}tail',
+          'C:11:"ArrayObject":99:{}',
+          'C:11:"ArrayObject":1:{xy}',
+      );
+      $unchanged_out = unserialize( $replacer->run( serialize( array_fill_keys( $unchanged_keys, 'old' ) ) ) );
+      echo 'preserved: ', ( array_keys( $unchanged_out ) === $unchanged_keys ? 'OK' : 'MISMATCH' ), "\n";
 
       // Cyclic serialized array keys must terminate even when recurse_objects is false.
       $no_obj = new \WP_CLI\SearchReplacer( 'old', 'newlonger', false, false, '', '/', false, -1, true );
@@ -3238,6 +3285,8 @@ Feature: Do global search/replace
       i:08; => 3
       a:2:{s:3:"old";i:08;s:9:"newlonger";i:2;} => 4
       a:1:{i:0;s:9:"newlonger";} => 5
+      s:9:"newlonger"; => 6
+      preserved: OK
       a:1:{s:4:"self";a:1:{s:4:"self";R:2;}} => newlonger
       a:1:{s:4:"self";a:2:{s:9:"newlonger";s:9:"newlonger";s:4:"self";R:2;}} => 1
       """
