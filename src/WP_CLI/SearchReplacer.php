@@ -79,11 +79,29 @@ class SearchReplacer {
 	 * Count of accepted string replacements made by this instance.
 	 *
 	 * Used by replace_key() to keep the original bytes of a serialized key
-	 * when recursive traversal makes no replacement.
+	 * when recursive traversal makes no replacement, and by
+	 * replace_object_property_names() to detect in-place changes to objects
+	 * held in ArrayAccess offsets.
 	 *
 	 * @var int
 	 */
 	private $replacements = 0;
+
+	/**
+	 * References to ancestor array elements currently being traversed by
+	 * replace_array_keys(), used to break reference cycles without comparing
+	 * distinct cyclic arrays with `===`.
+	 *
+	 * @var array<int, array>
+	 */
+	private $active_array_refs = array();
+
+	/**
+	 * Unique sentinel object used by is_active_array_ref().
+	 *
+	 * @var \stdClass|null
+	 */
+	private $cycle_marker = null;
 
 	/**
 	 * @var int
@@ -191,7 +209,10 @@ class SearchReplacer {
 					return $data;
 				}
 
-				if ( is_array( $data ) || is_object( $data ) ) {
+				// With --recurse-keys, array cycles are detected by reference identity in
+				// replace_array_keys() so mutually cyclic arrays do not trigger PHP's
+				// recursive comparison error in strict in_array().
+				if ( is_object( $data ) || ( ! $this->recurse_keys && is_array( $data ) ) ) {
 					// If we've seen this exact object or array before, short circuit
 					if ( in_array( $data, $visited_data, true ) ) {
 						return $data; // Avoid infinite loops when there's a cycle
@@ -612,11 +633,56 @@ class SearchReplacer {
 		$this->commit_key_logs( $renames, $key_logs );
 		$replaced = array();
 		foreach ( $data as $key => &$value ) {
-			$value                        = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
+			if ( is_array( $value ) ) {
+				if ( ! $this->is_active_array_ref( $value ) ) {
+					$this->active_array_refs[] =& $value;
+					try {
+						$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
+					} finally {
+						array_pop( $this->active_array_refs );
+					}
+				}
+			} else {
+				$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
+			}
 			$replaced[ $renames[ $key ] ] =& $value;
 		}
 		unset( $value );
 		return $replaced;
+	}
+
+	/**
+	 * Check whether an array element aliases an ancestor array currently being traversed.
+	 *
+	 * Temporarily swaps the element with a single-element array holding a unique
+	 * object marker, then checks whether any active ancestor reference observes
+	 * that marker. Wrapping the marker in an array stays compatible with PHP 7.4+
+	 * typed `array` properties, and comparing only the marker object avoids PHP's
+	 * recursive array comparison error on mutually cyclic arrays.
+	 *
+	 * @param array $value The array element to test, by reference.
+	 * @return bool Whether $value aliases an active ancestor array.
+	 */
+	private function is_active_array_ref( &$value ) {
+		if ( ! $this->active_array_refs ) {
+			return false;
+		}
+		if ( null === $this->cycle_marker ) {
+			$this->cycle_marker = new \stdClass();
+		}
+		$marker = $this->cycle_marker;
+		$saved  = $value;
+		$value  = array( $marker );
+		$active = false;
+		foreach ( $this->active_array_refs as &$ancestor ) {
+			if ( is_array( $ancestor ) && 1 === count( $ancestor ) && isset( $ancestor[0] ) && $ancestor[0] === $marker ) {
+				$active = true;
+				break;
+			}
+		}
+		unset( $ancestor );
+		$value = $saved;
+		return $active;
 	}
 
 	/**
@@ -647,10 +713,14 @@ class SearchReplacer {
 	 * @return object The processed object.
 	 */
 	private function replace_object_property_names( $data, $is_array_access, $recursion_level, $visited_data ) {
-		$keys = array();
+		$keys            = array();
+		$iterated_values = array();
 		try {
 			foreach ( $data as $key => $value ) {
 				$keys[] = $key;
+				if ( $is_array_access ) {
+					$iterated_values[ $key ] = $value;
+				}
 			}
 		} catch ( \Error $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
 			$this->fail_key_replacement( $data, $exception );
@@ -727,19 +797,26 @@ class SearchReplacer {
 			$refs      = array();
 			$originals = array();
 			foreach ( $renames as $key => $new_key ) {
-				if ( ! $is_array_access && $new_key !== $key ) {
+				if ( $is_array_access ) {
+					// Reuse the value yielded by iteration, matching the flag-off path,
+					// so custom ArrayAccess classes whose offsetGet() throws still work.
+					$originals[ $key ] = $iterated_values[ $key ];
+				} elseif ( $new_key !== $key ) {
 					$refs[ $key ]      = &$data->$key;
 					$originals[ $key ] = $refs[ $key ];
 				} else {
-					$originals[ $key ] = $this->read_property( $data, $is_array_access, $key );
+					$originals[ $key ] = $data->$key;
 				}
 			}
 
 			// Stage all processed values before touching the object.
 			$this->commit_key_logs( $renames, $key_logs );
-			$values = array();
+			$values  = array();
+			$changed = array();
 			foreach ( $renames as $key => $new_key ) {
-				$values[ $key ] = $this->run_recursively( $originals[ $key ], false, $recursion_level + 1, $visited_data );
+				$replacements_before = $this->replacements;
+				$values[ $key ]      = $this->run_recursively( $originals[ $key ], false, $recursion_level + 1, $visited_data );
+				$changed[ $key ]     = $this->replacements !== $replacements_before;
 				if ( isset( $readonly[ $key ] ) && $values[ $key ] !== $originals[ $key ] ) {
 					throw new \Error( sprintf( 'Cannot modify readonly property %s::$%s', get_class( $data ), $key ) ); // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
 				}
@@ -754,7 +831,7 @@ class SearchReplacer {
 				if ( isset( $readonly[ $key ] ) ) {
 					continue;
 				}
-				if ( $is_array_access && $new_key === $key && $values[ $key ] === $originals[ $key ] ) {
+				if ( $is_array_access && $new_key === $key && ! $changed[ $key ] ) {
 					continue;
 				}
 				if ( $is_array_access ) {
@@ -846,18 +923,6 @@ class SearchReplacer {
 			$seen[ $new_key ] = true;
 		}
 		return false;
-	}
-
-	/**
-	 * Read one property or offset from an object or ArrayAccess instance.
-	 *
-	 * @param object $data            The object to read from.
-	 * @param bool   $is_array_access Whether the object implements ArrayAccess.
-	 * @param string $key             The property name or offset.
-	 * @return mixed The property value.
-	 */
-	private function read_property( $data, $is_array_access, $key ) {
-		return $is_array_access ? $data[ $key ] : $data->$key;
 	}
 
 	/**

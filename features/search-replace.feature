@@ -3269,6 +3269,32 @@ Feature: Do global search/replace
       foreach ( $cyclic_out as $key => $value ) {
           echo $key, ' => ', $value, "\n";
       }
+
+      // Mutually cyclic arrays must not trigger a recursive comparison error.
+      $a          = array();
+      $b          = array();
+      $a['self']  =& $b;
+      $a['label'] = 'old';
+      $b['self']  =& $a;
+      $b['label'] = 'different';
+      $mutual_key = serialize( $a );
+      $x          = array();
+      $y          = array();
+      $z          = array();
+      $x['next']  =& $y;
+      $x['old']   = 'old';
+      $y['next']  =& $z;
+      $y['label'] = 'mid';
+      $z['next']  =& $x;
+      $z['label'] = 'old';
+      $triple_key = serialize( $x );
+      foreach ( array( 'obj' => $replacer, 'no_obj' => $no_obj ) as $mode => $instance ) {
+          $res  = unserialize( $instance->run( serialize( array( $mutual_key => 'old', $triple_key => 'old' ) ) ) );
+          $keys = array_keys( $res );
+          $u0   = unserialize( $keys[0] );
+          $u1   = unserialize( $keys[1] );
+          echo $mode, ':', $u0['label'], '|', $u0['self']['label'], '|', $u0['self']['self']['label'], '|', $u1['newlonger'], '|', $u1['next']['next']['label'], '|', $u1['next']['next']['next']['newlonger'], "\n";
+      }
       """
 
     When I try `wp eval-file recurse-keys-serialized-edge-cases.php`
@@ -3289,4 +3315,102 @@ Feature: Do global search/replace
       preserved: OK
       a:1:{s:4:"self";a:1:{s:4:"self";R:2;}} => newlonger
       a:1:{s:4:"self";a:2:{s:9:"newlonger";s:9:"newlonger";s:4:"self";R:2;}} => 1
+      obj:newlonger|different|newlonger|newlonger|newlonger|newlonger
+      no_obj:newlonger|different|newlonger|newlonger|newlonger|newlonger
+      """
+
+  Scenario: Custom ArrayAccess containers use iterated values and write back modified clones with --recurse-keys
+    Given a WP install
+    And a recurse-keys-custom-arrayaccess.php file:
+      """
+      <?php
+      class Recurse_Keys_Throwing_Get_ArrayAccess implements ArrayAccess, IteratorAggregate {
+          public $items = array();
+          public function __construct( $items ) {
+              $this->items = $items;
+          }
+          #[ReturnTypeWillChange]
+          public function getIterator() {
+              return new ArrayIterator( $this->items );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetExists( $key ) {
+              return isset( $this->items[ $key ] );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetGet( $key ) {
+              throw new Exception( 'offsetGet must not be called' );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetSet( $key, $value ) {
+              $this->items[ $key ] = $value;
+          }
+          #[ReturnTypeWillChange]
+          public function offsetUnset( $key ) {
+              unset( $this->items[ $key ] );
+          }
+      }
+      class Recurse_Keys_Cloning_ArrayAccess implements ArrayAccess, IteratorAggregate {
+          public $items         = array();
+          public static $writes = array();
+          public function __construct( $items ) {
+              $this->items = $items;
+          }
+          #[ReturnTypeWillChange]
+          public function getIterator() {
+              $clones = array();
+              foreach ( array_keys( $this->items ) as $key ) {
+                  $clones[ $key ] = $this->offsetGet( $key );
+              }
+              return new ArrayIterator( $clones );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetExists( $key ) {
+              return isset( $this->items[ $key ] );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetGet( $key ) {
+              $value = $this->items[ $key ];
+              return is_object( $value ) ? clone $value : $value;
+          }
+          #[ReturnTypeWillChange]
+          public function offsetSet( $key, $value ) {
+              self::$writes[]      = $key;
+              $this->items[ $key ] = $value;
+          }
+          #[ReturnTypeWillChange]
+          public function offsetUnset( $key ) {
+              unset( $this->items[ $key ] );
+          }
+      }
+      $allowed = array( 'stdClass', 'Recurse_Keys_Throwing_Get_ArrayAccess', 'Recurse_Keys_Cloning_ArrayAccess' );
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () use ( $allowed ) {
+              return array( 'allowed_classes' => $allowed );
+          }
+      );
+      $replacer     = new \WP_CLI\SearchReplacer( 'old', 'NEW', true, false, '', '/', false, -1, true );
+      $throwing_get = new Recurse_Keys_Throwing_Get_ArrayAccess( array( 'label' => 'old/value', 'keep' => 'same' ) );
+      $res_get      = unserialize( $replacer->run( serialize( $throwing_get ) ), array( 'allowed_classes' => $allowed ) );
+      $cloning      = new Recurse_Keys_Cloning_ArrayAccess(
+          array(
+              'changed' => (object) array( 'p' => 'old' ),
+              'renamed' => (object) array( 'old' => 'v' ),
+              'same'    => (object) array( 'p' => 'keep' ),
+          )
+      );
+      $res_clone    = unserialize( $replacer->run( serialize( $cloning ) ), array( 'allowed_classes' => $allowed ) );
+      echo json_encode( $res_get->items, JSON_UNESCAPED_SLASHES ), "\n";
+      echo json_encode( $res_clone->items ), "\n";
+      echo json_encode( Recurse_Keys_Cloning_ArrayAccess::$writes ), "\n";
+      """
+
+    When I run `wp eval-file recurse-keys-custom-arrayaccess.php`
+    Then STDERR should be empty
+    And STDOUT should be:
+      """
+      {"label":"NEW/value","keep":"same"}
+      {"changed":{"p":"NEW"},"renamed":{"NEW":"v"},"same":{"p":"keep"}}
+      ["changed","renamed"]
       """
