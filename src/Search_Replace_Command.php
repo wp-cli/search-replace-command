@@ -773,20 +773,30 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$count = $match_count;
 			} elseif ( $has_json ) {
 				// Single query with OR to avoid counting rows that match both forms twice.
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql LIKE BINARY %s OR $col_sql LIKE BINARY %s;", '%' . self::esc_like( $old ) . '%', '%' . self::esc_like( $old_json ) . '%' ) );
+				$sql = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' )
+					. " OR $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s;', '%' . self::esc_like( $old_json ) . '%' );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$count = (int) $wpdb->get_var( $sql );
 			} elseif ( ! $this->log_handle ) {
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql LIKE BINARY %s;", '%' . self::esc_like( $old ) . '%' ) );
+				$sql = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s;', '%' . self::esc_like( $old ) . '%' );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above
+				$count = (int) $wpdb->get_var( $sql );
 			}
 		} else {
 			if ( $has_json ) {
 				// Single nested REPLACE handles both plain and JSON-encoded forms in one pass.
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->query( $wpdb->prepare( "UPDATE $table_sql SET $col_sql = REPLACE(REPLACE($col_sql, %s, %s), %s, %s);", $old, $new, $old_json, $new_json ) );
+				$sql = "UPDATE $table_sql SET $col_sql = REPLACE(REPLACE($col_sql"
+					. $wpdb->prepare( ', %s, %s), %s, %s);', $old, $new, $old_json, $new_json );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$count = (int) $wpdb->query( $sql );
 			} else {
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->query( $wpdb->prepare( "UPDATE $table_sql SET $col_sql = REPLACE($col_sql, %s, %s);", $old, $new ) );
+				$sql = "UPDATE $table_sql SET $col_sql = REPLACE($col_sql"
+					. $wpdb->prepare( ', %s, %s);', $old, $new );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$count = (int) $wpdb->query( $sql );
 			}
 			if ( $wpdb->last_error ) {
 				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
@@ -1080,7 +1090,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$insert .= ') VALUES ';
 		$insert .= "\n";
 
-		$sql    = $insert;
+		$sql    = '';
 		$values = array();
 
 		$index              = 1;
@@ -1110,13 +1120,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( 0 === $index % $export_insert_size || $index === $count ) {
 				$sql .= ";\n";
 
-				$sql = $wpdb->remove_placeholder_escape( $wpdb->prepare( $sql, $values ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
+				if ( ! empty( $values ) ) {
+					$sql = $wpdb->remove_placeholder_escape( $wpdb->prepare( $sql, $values ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
+				}
 
-				fwrite( $this->export_handle, $sql );
+				fwrite( $this->export_handle, $insert . $sql );
 
 				// If there is still rows to loop, reset $sql and $values variables.
 				if ( $count > $index ) {
-					$sql    = $insert;
+					$sql    = '';
 					$values = array();
 				}
 			} else { // Otherwise just add comma and new line
@@ -1694,9 +1706,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$table_sql = self::esc_sql_ident( $table );
 		$col_sql   = self::esc_sql_ident( $col );
+		$sql       = "SELECT {$primary_keys_sql}{$col_sql} FROM {$table_sql} WHERE {$col_sql}"
+			. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
 
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-		$results = $wpdb->get_results( $wpdb->prepare( "SELECT {$primary_keys_sql}{$col_sql} FROM {$table_sql} WHERE {$col_sql} LIKE BINARY %s", '%' . self::esc_like( $old ) . '%' ), ARRAY_N );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above
+		$results = $wpdb->get_results( $sql, ARRAY_N );
 
 		if ( empty( $results ) ) {
 			return 0;
