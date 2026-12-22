@@ -1518,6 +1518,139 @@ Feature: Do global search/replace
       Success: Made 0 replacements.
       """
 
+  Scenario: Precise search and replace distinguishes integer-looking text primary keys
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_sr_key_test ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
+    And I run `wp db query "INSERT INTO wp_sr_key_test (id, url) VALUES ('001', 'https://old.example/foo'), ('1abc', 'https://old.example/baz');"`
+    # Give row '1' a value over the 16 KiB inline fetch threshold so it hits the per-row WHERE lookup.
+    And an insert-oversized-row.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->insert( 'wp_sr_key_test', array( 'id' => '1', 'url' => 'https://old.example/bar-' . str_repeat( 'x', 20000 ) ), array( '%s', '%s' ) );
+      """
+    And I run `wp eval-file insert-oversized-row.php`
+
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_test --all-tables-with-prefix --include-columns=url --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 3 replacements.
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '001';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/foo
+      """
+
+    When I run `wp db query "SELECT SUBSTR(url, 1, 24) FROM wp_sr_key_test WHERE id = '1';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/bar-
+      """
+
+    When I run `wp db query "SELECT LENGTH(url) FROM wp_sr_key_test WHERE id = '1';"`
+    Then STDOUT should contain:
+      """
+      20024
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_test WHERE id = '1abc';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/baz
+      """
+
+    # WordPress maps `ID` to `%d` in `$wpdb->field_types`; updates must still quote text primary keys.
+    When I run `wp db query "CREATE TABLE wp_sr_upper_id_test ( ID VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
+    And I run `wp db query "INSERT INTO wp_sr_upper_id_test (ID, url) VALUES ('001', 'https://old.example/foo'), ('1', 'https://old.example/bar'), ('1abc', 'https://old.example/baz');"`
+    And I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_upper_id_test --all-tables-with-prefix --include-columns=url --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 3 replacements.
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_upper_id_test WHERE ID = '001';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/foo
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_upper_id_test WHERE ID = '1';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/bar
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_upper_id_test WHERE ID = '1abc';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/baz
+      """
+
+    # Autocommit and CAS replay helpers must also quote text primary keys named `ID`.
+    Given a check-text-key-replay.php file:
+      """
+      <?php
+      global $wpdb;
+      $cmd    = new Search_Replace_Command();
+      $commit = new ReflectionMethod( Search_Replace_Command::class, 'commit_or_replay_batch' );
+      $replay = new ReflectionMethod( Search_Replace_Command::class, 'replay_updates_autocommit' );
+      if ( PHP_VERSION_ID < 80100 ) {
+          $commit->setAccessible( true );
+          $replay->setAccessible( true );
+      }
+      $batch = array( array( array( 'ID' => '1' ), 'https://replayed.example/bar', 'https://new.example/bar' ) );
+      // A mismatched thread ID simulates a reconnect before COMMIT and replays in autocommit mode.
+      $replayed = $commit->invoke( $cmd, 'wp_sr_upper_id_test', 'url', $batch, -1 );
+      // A CAS replay when the row already holds the new value must verify '1', not '001'.
+      $cas     = $replay->invoke( $cmd, 'wp_sr_upper_id_test', 'url', $batch, true );
+      $row_001 = $wpdb->get_var( "SELECT url FROM wp_sr_upper_id_test WHERE ID = '001'" );
+      $row_1   = $wpdb->get_var( "SELECT url FROM wp_sr_upper_id_test WHERE ID = '1'" );
+      $row_abc = $wpdb->get_var( "SELECT url FROM wp_sr_upper_id_test WHERE ID = '1abc'" );
+      echo "{$replayed}|{$cas}|{$row_001}|{$row_1}|{$row_abc}";
+      """
+    When I run `wp eval-file check-text-key-replay.php`
+    Then STDOUT should be:
+      """
+      1|1|https://new.example/foo|https://replayed.example/bar|https://new.example/baz
+      """
+
+    # Cross the 500-row chunk boundary on the integer-looking key '1' so the cursor comparison is exercised.
+    Given an insert-paged-rows.php file:
+      """
+      <?php
+      global $wpdb;
+      $values = array();
+      for ( $i = 1; $i <= 499; $i++ ) {
+          $values[] = sprintf( "('%04d', 'https://old.example/%d')", $i, $i );
+      }
+      $values[] = "('1', 'https://old.example/one')";
+      $values[] = "('1abc', 'https://old.example/after')";
+      foreach ( array_chunk( $values, 200 ) as $chunk ) {
+          $wpdb->query( 'INSERT INTO wp_sr_key_paged (id, url) VALUES ' . implode( ',', $chunk ) );
+      }
+      """
+    When I run `wp db query "CREATE TABLE wp_sr_key_paged ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
+    And I run `wp eval-file insert-paged-rows.php`
+    And I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_paged --all-tables-with-prefix --include-columns=url --precise --dry-run`
+    Then STDOUT should contain:
+      """
+      Success: 501 replacements to be made.
+      """
+
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_paged --all-tables-with-prefix --include-columns=url --precise`
+    Then STDOUT should contain:
+      """
+      Success: Made 501 replacements.
+      """
+
+    When I run `wp db query "SELECT url FROM wp_sr_key_paged WHERE id = '1abc';"`
+    Then STDOUT should contain:
+      """
+      https://new.example/after
+      """
+
   @require-mysql
   Scenario: Chunking a regex search and replace works without skipping lines
     Given a WP install
@@ -1961,12 +2094,11 @@ Feature: Do global search/replace
           $commit->setAccessible( true );
           $replay->setAccessible( true );
       }
-      $batch    = array( array( array( 'ID' => '1' ), 'replayed-new', 'replayed-old' ) );
-      $enum_pks = array( 'ID' => 0 );
+      $batch = array( array( array( 'ID' => '1' ), 'replayed-new', 'replayed-old' ) );
       // A mismatched thread ID simulates a reconnect before COMMIT and replays in autocommit mode.
-      $replayed = $commit->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, -1, $enum_pks );
+      $replayed = $commit->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, -1 );
       // A CAS replay when the row already holds the new value must verify label '1', not index 1 ('10').
-      $cas      = $replay->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, true, $enum_pks );
+      $cas      = $replay->invoke( $cmd, 'wp_enum_upper_id_pk', 'val', $batch, true );
       $row_one  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '1'" );
       $row_ten  = $wpdb->get_var( "SELECT val FROM wp_enum_upper_id_pk WHERE ID = '10'" );
       echo "{$replayed}:{$cas}:{$row_one}:{$row_ten}";
