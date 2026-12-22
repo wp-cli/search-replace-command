@@ -1088,16 +1088,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( ( 0 === $index % $export_insert_size && $index > 0 ) || $index === $count ) {
 				$sql .= ";\n";
 
-				if ( method_exists( $wpdb, 'remove_placeholder_escape' ) ) {
-					// since 4.8.3
-
-					// @phpstan-ignore method.nonObject
-					$sql = $wpdb->remove_placeholder_escape( $wpdb->prepare( $sql, array_values( $values ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
-				} else {
-					// 4.8.2 or less
-					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
-					$sql = $wpdb->prepare( $sql, array_values( $values ) );
-				}
+				$sql = $wpdb->remove_placeholder_escape( $wpdb->prepare( $sql, array_values( $values ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
 
 				fwrite( $this->export_handle, $sql );
 
@@ -1230,17 +1221,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private static function esc_like( $old ) {
 		global $wpdb;
 
-		// Remove notices in 4.0 and support backwards compatibility
-		if ( method_exists( $wpdb, 'esc_like' ) ) {
-			// 4.0
-			$old = $wpdb->esc_like( $old );
-		} else {
-			// Note: this double escaping is actually necessary, even though `esc_like()` will be used in a `prepare()`.
-			// @phpstan-ignore function.deprecated
-			$old = like_escape( esc_sql( $old ) ); // phpcs:ignore WordPress.WP.DeprecatedFunctions.like_escapeFound -- BC-layer for WP 3.9 or less.
-		}
-
-		return $old;
+		return $wpdb->esc_like( $old );
 	}
 
 	/**
