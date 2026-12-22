@@ -682,7 +682,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @return array{0: list<array{0: string, 1: string, 2: string, 3: string}>, 1: int}
 	 */
 	private function php_export_table( $table, $old, $new ) {
-		list( $primary_keys, $columns, $all_columns ) = self::get_columns( $table );
+		list( $primary_keys, , $all_columns ) = self::get_columns( $table );
 
 		$chunk_size = getenv( 'BEHAT_RUN' ) ? 10 : 1000;
 		$args       = array(
@@ -699,7 +699,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		$rows = array();
-		foreach ( new Iterators\Table( $args ) as $i => $row ) {
+		foreach ( new Iterators\Table( $args ) as $row ) {
 			$row_fields = array();
 			foreach ( $all_columns as $col ) {
 				$value = $row->$col;
@@ -997,16 +997,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 				}
 
 				if ( $in_transaction ) {
-					$count         += $this->commit_or_replay_batch( $table, $col, $tx_batch, $tx_thread_id );
-					$in_transaction = false;
-					$tx_thread_id   = 0;
-					$tx_batch       = array();
-					$tx_bytes       = 0;
+					$count += $this->commit_or_replay_batch( $table, $col, $tx_batch, $tx_thread_id );
 				}
 			} catch ( \Throwable $e ) {
 				if ( $in_transaction ) {
 					$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
-					$in_transaction = false;
 				}
 				throw $e;
 			}
