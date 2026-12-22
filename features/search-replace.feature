@@ -1217,6 +1217,58 @@ Feature: Do global search/replace
       """
     And STDERR should be empty
 
+  Scenario: Passing --no-export and --no-log disables exporting and logging
+    Given a WP install
+    And I run `wp post create --post_title=no-flag-target --porcelain`
+    And save STDOUT as {POST_ID}
+
+    When I run `wp search-replace no-flag-target no-flag-replaced wp_posts --include-columns=post_title,post_content --dry-run --no-export`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column     | Replacements | Type |
+      | wp_posts | post_title | 1            | SQL  |
+    And STDOUT should contain:
+      """
+      Success: 1 replacement to be made.
+      """
+    And STDERR should be empty
+
+    When I run `wp search-replace no-flag-target no-flag-replaced wp_posts --include-columns=post_title,post_content --dry-run --no-log`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column       | Replacements | Type |
+      | wp_posts | post_title   | 1            | SQL  |
+      | wp_posts | post_content | 0            | SQL  |
+    And STDOUT should contain:
+      """
+      Success: 1 replacement to be made.
+      """
+    And STDOUT should not contain:
+      """
+      wp_posts.post_title:
+      """
+    And STDERR should be empty
+
+    # Use --precise so the affected-row count is 1 on both MySQL and SQLite (SQLite counts all matched rows on UPDATE without WHERE).
+    When I run `wp search-replace no-flag-target no-flag-replaced wp_posts --include-columns=post_title,post_content --precise --no-export --no-log`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+    And STDOUT should not contain:
+      """
+      exported to
+      """
+    And STDOUT should not contain:
+      """
+      wp_posts.post_title:
+      """
+    And STDERR should be empty
+
+    When I run `wp post get {POST_ID} --field=title`
+    Then STDOUT should be:
+      """
+      no-flag-replaced
+      """
+
   # Regression test for https://github.com/wp-cli/search-replace-command/issues/58
   @require-mysql
   Scenario: The parameters --regex and --all-tables-with-prefix produce valid SQL
