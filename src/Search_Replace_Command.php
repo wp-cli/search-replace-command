@@ -549,7 +549,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				continue;
 			}
 
-			list( $primary_keys, $columns, $all_columns ) = self::get_columns( $table );
+			list( $primary_keys, $columns, $all_columns, $enum_set_primary_keys ) = self::get_columns( $table );
 
 			// since we'll be updating one row at a time,
 			// we need a primary key to identify the row
@@ -630,7 +630,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				if ( $php_only || $this->regex || null !== $serial_row ) {
 					$type = 'PHP';
 					// Nothing to replace in a column without matches.
-					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new );
+					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys );
 				} else {
 					$type = 'SQL';
 					if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
@@ -800,7 +800,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return $count;
 	}
 
-	private function php_handle_col( $col, $primary_keys, $table, $old, $new ) {
+	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys = array() ) {
 		global $wpdb;
 
 		$count    = 0;
@@ -820,22 +820,29 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$where_key = "WHERE $base_key_condition";
 		}
 
-		$escaped_primary_keys = self::esc_sql_ident( $primary_keys );
-		$primary_keys_sql     = implode( ',', $escaped_primary_keys );
-		$order_by_keys        = array_map(
-			static function ( $key ) {
-				return "{$key} ASC";
+		// Use CONCAT() for ENUM/SET primary keys so ORDER BY and cursor comparisons
+		// both use string order rather than mixing declaration-index order with string comparison.
+		$enum_set_primary_keys = array_flip( $enum_set_primary_keys );
+		$escaped_primary_keys  = self::esc_sql_ident( $primary_keys );
+		$primary_keys_sql      = implode( ',', $escaped_primary_keys );
+		$order_by_keys         = array_map(
+			static function ( $key, $escaped_key ) use ( $enum_set_primary_keys ) {
+				if ( isset( $enum_set_primary_keys[ $key ] ) ) {
+					return "CONCAT({$escaped_key}) ASC";
+				}
+				return "{$escaped_key} ASC";
 			},
+			$primary_keys,
 			$escaped_primary_keys
 		);
-		$order_by_sql         = 'ORDER BY ' . implode( ',', $order_by_keys );
-		$limit                = 500;
-		$inline_max_bytes     = 16384; // 16 KiB inline fetch threshold to avoid N+1 SELECT queries while bounding memory.
-		$tx_max_row_bytes     = 262144; // 256 KiB single-row cap for batched transaction writes.
-		$tx_max_batch_bytes   = 2097152; // 2 MiB cumulative writeset cap per transaction batch.
-		$can_use_tx           = ! $this->dry_run && self::can_start_transaction();
-		$pk_count             = count( $primary_keys );
-		$inline_select_cols   = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
+		$order_by_sql          = 'ORDER BY ' . implode( ',', $order_by_keys );
+		$limit                 = 500;
+		$inline_max_bytes      = 16384; // 16 KiB inline fetch threshold to avoid N+1 SELECT queries while bounding memory.
+		$tx_max_row_bytes      = 262144; // 256 KiB single-row cap for batched transaction writes.
+		$tx_max_batch_bytes    = 2097152; // 2 MiB cumulative writeset cap per transaction batch.
+		$can_use_tx            = ! $this->dry_run && self::can_start_transaction();
+		$pk_count              = count( $primary_keys );
+		$inline_select_cols    = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
 
 		// 2 errors:
 		// - WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
@@ -907,6 +914,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 						foreach ( (array) $keys as $k => $v ) {
 							$update_where[ $k ] = $v;
 						}
+						$update_where_format = self::build_where_format( $update_where );
 
 						$val_bytes = is_string( $value ) ? strlen( $value ) : 0;
 
@@ -933,7 +941,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 							}
 						}
 
-						$result = $wpdb->update( $table, array( $col => $value ), $update_where );
+						$result = $wpdb->update( $table, array( $col => $value ), $update_where, null, $update_where_format );
 
 						if ( $in_transaction ) {
 							$current_thread_id = self::get_mysqli_thread_id();
@@ -1013,10 +1021,16 @@ class Search_Replace_Command extends WP_CLI_Command {
 					$k = $primary_keys[ $i ];
 					$v = $last_row[ $i ];
 
+					$key_expr  = self::esc_sql_ident( $k );
+					$key_value = self::esc_sql_value( $v );
+					if ( isset( $enum_set_primary_keys[ $k ] ) ) {
+						$key_expr = 'CONCAT(' . $key_expr . ')';
+					}
+
 					if ( $i < $last_key_index ) {
-						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' = ' . self::esc_sql_value( $v );
+						$next_key_subconditions[] = $key_expr . ' = ' . $key_value;
 					} else {
-						$next_key_subconditions[] = self::esc_sql_ident( $k ) . ' > ' . self::esc_sql_value( $v );
+						$next_key_subconditions[] = $key_expr . ' > ' . $key_value;
 					}
 				}
 
@@ -1113,11 +1127,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private static function get_columns( $table ) {
 		global $wpdb;
 
-		$table_sql       = self::esc_sql_ident( $table );
-		$primary_keys    = array();
-		$text_columns    = array();
-		$all_columns     = array();
-		$suppress_errors = $wpdb->suppress_errors();
+		$table_sql             = self::esc_sql_ident( $table );
+		$primary_keys          = array();
+		$text_columns          = array();
+		$all_columns           = array();
+		$enum_set_primary_keys = array();
+		$suppress_errors       = $wpdb->suppress_errors();
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
 		$results = $wpdb->get_results( "DESCRIBE $table_sql" );
@@ -1126,6 +1141,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 			foreach ( $results as $col ) {
 				if ( 'PRI' === $col->Key ) {
 					$primary_keys[] = $col->Field;
+					if ( preg_match( '/^(?:enum|set)\(/i', $col->Type ) ) {
+						$enum_set_primary_keys[] = $col->Field;
+					}
 				}
 				if ( self::is_text_col( $col->Type ) ) {
 					$text_columns[] = $col->Field;
@@ -1134,7 +1152,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 		}
 		$wpdb->suppress_errors( $suppress_errors );
-		return array( $primary_keys, $text_columns, $all_columns );
+		return array( $primary_keys, $text_columns, $all_columns, $enum_set_primary_keys );
 	}
 
 	/**
@@ -1284,12 +1302,26 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
+	 * Builds a position-aligned `$where_format` array forcing `%s` for every column.
+	 *
+	 * WordPress defaults columns such as `ID` to `%d` in `$wpdb->field_types`, which makes
+	 * MySQL compare text primary keys numerically (so `ID = 1` matches `'001'` and `'1abc'`)
+	 * and ENUM/SET values by numeric index instead of string label.
+	 *
+	 * @param array<string, mixed> $where WHERE column/value pairs.
+	 * @return array<int, string> Format list.
+	 */
+	private static function build_where_format( array $where ) {
+		return array_fill( 0, count( $where ), '%s' );
+	}
+
+	/**
 	 * Replays a batch of updates row-by-row in autocommit mode after a transaction rollback or reconnect.
 	 *
-	 * @param string                                                      $table       Table name.
-	 * @param string                                                      $col         Column name.
-	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch    Pending updates `[ $where, $new_val, $old_val ]`.
-	 * @param bool                                                        $match_old   When true, restrict each UPDATE with `AND col = $old_val` (CAS) so already-committed rows are not rewritten.
+	 * @param string                                                         $table     Table name.
+	 * @param string                                                         $col       Column name.
+	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch     Pending updates `[ $where, $new_val, $old_val ]`.
+	 * @param bool                                                           $match_old When true, restrict each UPDATE with `AND col = $old_val` (CAS) so already-committed rows are not rewritten.
 	 * @return int Number of successfully applied updates.
 	 */
 	private function replay_updates_autocommit( $table, $col, array $batch, $match_old = false ) {
@@ -1304,7 +1336,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( $match_old ) {
 				$where[ $col ] = $item[2];
 			}
-			$res = $wpdb->update( $table, array( $col => $item[1] ), $where );
+			$where_format = self::build_where_format( $where );
+			$res          = $wpdb->update( $table, array( $col => $item[1] ), $where, null, $where_format );
 			if ( false === $res ) {
 				$this->record_update_error( $table, $col );
 				continue;
@@ -1336,10 +1369,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Commits an open transaction batch if the mysqli session is intact, or replays in autocommit mode on failure.
 	 *
-	 * @param string                                                      $table        Table name.
-	 * @param string                                                      $col          Column name.
-	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch     Pending updates `[ $where, $new_val, $old_val ]`.
-	 * @param int                                                         $tx_thread_id Expected mysqli thread ID.
+	 * @param string                                                         $table        Table name.
+	 * @param string                                                         $col          Column name.
+	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch        Pending updates `[ $where, $new_val, $old_val ]`.
+	 * @param int                                                            $tx_thread_id Expected mysqli thread ID.
 	 * @return int Number of committed updates.
 	 */
 	private function commit_or_replay_batch( $table, $col, array $batch, $tx_thread_id ) {
@@ -1566,7 +1599,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
-	 * Puts MySQL string values in single quotes, to avoid them being interpreted as column names.
+	 * Puts MySQL values in single quotes, to avoid them being interpreted as column names.
+	 *
+	 * Integer-looking values are quoted too: for a text column, an unquoted `1` would also match `'001'` or `'1abc'`,
+	 * and for an ENUM/SET column it would match by numeric index instead of string label.
+	 * MySQL converts a quoted value to the column type when comparing it against a numeric column.
 	 *
 	 * @param string|string[] $values A single value or an array of values.
 	 * @return string|string[] A quoted string if given a string, or an array of quoted strings if given an array of strings.
@@ -1574,12 +1611,6 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 */
 	private static function esc_sql_value( $values ) {
 		$quote = static function ( $v ) {
-			// Don't quote integer values to avoid MySQL's implicit type conversion.
-			if ( preg_match( '/^[+-]?[0-9]{1,20}$/', $v ) ) { // MySQL BIGINT UNSIGNED max 18446744073709551615 (20 digits).
-				return esc_sql( $v );
-			}
-
-			// Put any string values between single quotes.
 			return "'" . esc_sql( $v ) . "'";
 		};
 
