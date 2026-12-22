@@ -3179,7 +3179,7 @@ Feature: Do global search/replace
       $headers['x-old'] = 'b';
       $replacer         = new \WP_CLI\SearchReplacer( 'old', 'new', true, false, '', '/', false, -1, true );
       $result           = unserialize( $replacer->run( serialize( $headers ) ), array( 'allowed_classes' => $allowed ) );
-      echo json_encode( array_keys( $result->getAll() ) );
+      echo json_encode( $result->getAll() );
       """
 
     When I try `wp eval-file recurse-keys-requests-headers.php`
@@ -3190,5 +3190,54 @@ Feature: Do global search/replace
       """
     And STDOUT should be:
       """
-      ["x-old"]
+      {"x-old":["a","b"]}
+      """
+
+  Scenario: Unmatched serialized keys, trailing bytes, and cyclic serialized keys are handled safely with --recurse-keys
+    Given a WP install
+    And a recurse-keys-serialized-edge-cases.php file:
+      """
+      <?php
+      $replacer = new \WP_CLI\SearchReplacer( 'old', 'newlonger', true, false, '', '/', false, -1, true );
+      $input    = array(
+          's:4:"keep";suffix'                             => 'old',
+          's:4:"keep";old'                                => 1,
+          's:4:"keep";s:1:"x";'                           => 2,
+          'i:08;'                                         => 3,
+          'a:2:{s:3:"old";i:08;s:9:"newlonger";i:2;}'     => 4,
+          'a:1:{i:0;s:3:"old";}'                          => 5,
+      );
+      $output   = unserialize( $replacer->run( serialize( $input ) ) );
+      foreach ( $output as $key => $value ) {
+          echo $key, ' => ', $value, "\n";
+      }
+
+      // Cyclic serialized array keys must terminate even when recurse_objects is false.
+      $no_obj = new \WP_CLI\SearchReplacer( 'old', 'newlonger', false, false, '', '/', false, -1, true );
+      $cyclic = array(
+          'a:1:{s:4:"self";a:1:{s:4:"self";R:2;}}'                     => 'old',
+          'a:1:{s:4:"self";a:2:{s:3:"old";s:3:"old";s:4:"self";R:2;}}' => 1,
+      );
+      $cyclic_out = unserialize( $no_obj->run( serialize( $cyclic ) ) );
+      foreach ( $cyclic_out as $key => $value ) {
+          echo $key, ' => ', $value, "\n";
+      }
+      """
+
+    When I try `wp eval-file recurse-keys-serialized-edge-cases.php`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      two keys would map onto the same key
+      """
+    And STDOUT should be:
+      """
+      s:4:"keep";suffix => newlonger
+      s:4:"keep";newlonger => 1
+      s:4:"keep";s:1:"x"; => 2
+      i:08; => 3
+      a:2:{s:3:"old";i:08;s:9:"newlonger";i:2;} => 4
+      a:1:{i:0;s:9:"newlonger";} => 5
+      a:1:{s:4:"self";a:1:{s:4:"self";R:2;}} => newlonger
+      a:1:{s:4:"self";a:2:{s:9:"newlonger";s:9:"newlonger";s:4:"self";R:2;}} => 1
       """

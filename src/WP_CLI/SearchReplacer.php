@@ -76,6 +76,16 @@ class SearchReplacer {
 	private $key_failure = false;
 
 	/**
+	 * Count of accepted string replacements made by this instance.
+	 *
+	 * Used by replace_key() to keep the original bytes of a serialized key
+	 * when recursive traversal makes no replacement.
+	 *
+	 * @var int
+	 */
+	private $replacements = 0;
+
+	/**
 	 * @var int
 	 */
 	private $max_recursion;
@@ -137,8 +147,9 @@ class SearchReplacer {
 	 * renaming the keys or property names of any object in $data fails, the
 	 * original $data is returned and no log entries are kept for it. For a
 	 * serialized string (which is all the command passes) that means the value
-	 * is left unchanged. For an array holding live objects, those objects may
-	 * still have been partly modified in place.
+	 * is left unchanged. For an array holding live objects or PHP references,
+	 * those objects or referenced values may still have been partly modified
+	 * in place.
 	 *
 	 * @param array|string $data            The data to operate on.
 	 * @param bool         $serialised      Does the value of $data need to be unserialized?
@@ -173,7 +184,7 @@ class SearchReplacer {
 		// some unseriliased data cannot be re-serialised eg. SimpleXMLElements
 		try {
 
-			if ( $this->recurse_objects ) {
+			if ( $this->recurse_objects || $this->recurse_keys ) {
 
 				// If we've reached the maximum recursion level, short circuit
 				if ( 0 !== $this->max_recursion && $recursion_level >= $this->max_recursion ) {
@@ -294,9 +305,7 @@ class SearchReplacer {
 	 * @return string The string with all replacements made as needed.
 	 */
 	private function replace_string( $data ) {
-		if ( $this->logging ) {
-			$old_data = $data;
-		}
+		$old_data = $data;
 		if ( $this->regex ) {
 			$search_regex  = $this->regex_delimiter;
 			$search_regex .= $this->from;
@@ -323,8 +332,11 @@ class SearchReplacer {
 				$data = str_replace( $this->from_json, $this->to_json, $data );
 			}
 		}
-		if ( $this->logging && $old_data !== $data ) {
-			$this->log_data[] = $old_data;
+		if ( $old_data !== $data ) {
+			++$this->replacements;
+			if ( $this->logging ) {
+				$this->log_data[] = $old_data;
+			}
 		}
 
 		return $data;
@@ -333,12 +345,13 @@ class SearchReplacer {
 	/**
 	 * Replace occurrences of the search string within an array key or property name.
 	 *
-	 * Integer keys are returned unchanged. String keys are routed through
-	 * run_recursively() so that keys holding serialized PHP values are
-	 * unserialized and re-serialized with updated lengths, just like values.
-	 * If the replacement fails (for example a PCRE error in regex mode) or
-	 * does not yield a string, the original key is kept instead of turning it
-	 * into an empty string.
+	 * Integer keys are returned unchanged. String keys whose entire contents are
+	 * a single serialized PHP value are routed through run_recursively() so that
+	 * nested lengths stay valid and disallowed classes are skipped, just like
+	 * values; if traversal makes no replacement, the original bytes are kept.
+	 * Other string keys (including serialized prefixes with trailing bytes) are
+	 * replaced as plain strings. If the replacement fails (for example a PCRE
+	 * error in regex mode) or does not yield a string, the original key is kept.
 	 *
 	 * @param int|string $key             The key or property name.
 	 * @param int        $recursion_level Current recursion depth.
@@ -348,16 +361,183 @@ class SearchReplacer {
 		if ( ! is_string( $key ) ) {
 			return $key;
 		}
-		$new_key = $this->run_recursively( $key, false, $recursion_level + 1 );
-		return is_string( $new_key ) ? $new_key : $key;
+		if ( ! self::is_complete_serialized( $key ) ) {
+			return $this->replace_string( $key );
+		}
+		$replacements_before = $this->replacements;
+		$new_key             = $this->run_recursively( $key, false, $recursion_level + 1 );
+		if ( ! is_string( $new_key ) || $this->replacements === $replacements_before ) {
+			return $key;
+		}
+		return $new_key;
+	}
+
+	/**
+	 * Check whether an entire string forms a single serialized PHP value with no trailing bytes.
+	 *
+	 * PHP's unserialize() accepts a valid serialized prefix followed by extra
+	 * bytes and discards the suffix on re-serialization, so keys must be
+	 * checked to span the full string before recursing into them.
+	 *
+	 * @param string $data The candidate string.
+	 * @return bool Whether the whole string spans a single serialized value.
+	 */
+	private static function is_complete_serialized( $data ) {
+		$length = strlen( $data );
+		if ( $length < 2 ) {
+			return false;
+		}
+		if ( 'N;' === $data ) {
+			return true;
+		}
+		if ( ':' !== $data[1] ) {
+			return false;
+		}
+
+		// Stack of remaining element counts for open `a:` and `O:` containers.
+		$stack  = array();
+		$offset = 0;
+		while ( true ) {
+			if ( $offset + 1 >= $length ) {
+				return false;
+			}
+			$type = $data[ $offset ];
+			if ( 'N' === $type ) {
+				if ( ';' !== $data[ $offset + 1 ] ) {
+					return false;
+				}
+				$offset += 2;
+			} elseif ( ':' !== $data[ $offset + 1 ] ) {
+				return false;
+			} elseif ( 'b' === $type || 'i' === $type || 'd' === $type || 'r' === $type || 'R' === $type ) {
+				$semi = strpos( $data, ';', $offset + 2 );
+				if ( false === $semi || $semi === $offset + 2 ) {
+					return false;
+				}
+				$offset = $semi + 1;
+			} elseif ( 's' === $type || 'E' === $type ) {
+				if ( 1 !== preg_match( '/\G([0-9]+):"/', $data, $matches, 0, $offset + 2 ) ) {
+					return false;
+				}
+				$str_len = (int) $matches[1];
+				$start   = $offset + 2 + strlen( $matches[0] );
+				if ( $str_len > $length - $start - 2 ) {
+					return false;
+				}
+				$end = $start + $str_len;
+				if ( '"' !== $data[ $end ] || ';' !== $data[ $end + 1 ] ) {
+					return false;
+				}
+				$offset = $end + 2;
+			} elseif ( 'S' === $type ) {
+				if ( 1 !== preg_match( '/\G([0-9]+):"/', $data, $matches, 0, $offset + 2 ) ) {
+					return false;
+				}
+				$str_len = (int) $matches[1];
+				$pos     = $offset + 2 + strlen( $matches[0] );
+				if ( $str_len > $length - $pos - 2 ) {
+					return false;
+				}
+				for ( $i = 0; $i < $str_len; $i++ ) {
+					if ( $pos >= $length ) {
+						return false;
+					}
+					if ( '\\' === $data[ $pos ] ) {
+						if ( $pos + 2 >= $length || 1 !== preg_match( '/\G[0-9a-fA-F]{2}/', $data, $hex_match, 0, $pos + 1 ) ) {
+							return false;
+						}
+						$pos += 3;
+					} else {
+						++$pos;
+					}
+				}
+				if ( $pos + 1 >= $length || '"' !== $data[ $pos ] || ';' !== $data[ $pos + 1 ] ) {
+					return false;
+				}
+				$offset = $pos + 2;
+			} elseif ( 'a' === $type ) {
+				if ( 1 !== preg_match( '/\G([0-9]+):\{/', $data, $matches, 0, $offset + 2 ) ) {
+					return false;
+				}
+				$count  = (int) $matches[1];
+				$offset = $offset + 2 + strlen( $matches[0] );
+				if ( $count > 0 ) {
+					if ( $count > intdiv( $length - $offset, 4 ) ) {
+						return false;
+					}
+					$stack[] = $count * 2;
+					continue;
+				}
+				if ( $offset >= $length || '}' !== $data[ $offset ] ) {
+					return false;
+				}
+				++$offset;
+			} elseif ( 'O' === $type || 'C' === $type ) {
+				if ( 1 !== preg_match( '/\G([0-9]+):"/', $data, $matches, 0, $offset + 2 ) ) {
+					return false;
+				}
+				$class_len = (int) $matches[1];
+				$start     = $offset + 2 + strlen( $matches[0] );
+				if ( $class_len > $length - $start - 2 ) {
+					return false;
+				}
+				$after = $start + $class_len;
+				if ( '"' !== $data[ $after ] || ':' !== $data[ $after + 1 ] ) {
+					return false;
+				}
+				if ( 1 !== preg_match( '/\G([0-9]+):\{/', $data, $matches, 0, $after + 2 ) ) {
+					return false;
+				}
+				$count  = (int) $matches[1];
+				$offset = $after + 2 + strlen( $matches[0] );
+				if ( 'C' === $type ) {
+					if ( $count > $length - $offset - 1 ) {
+						return false;
+					}
+					$end = $offset + $count;
+					if ( '}' !== $data[ $end ] ) {
+						return false;
+					}
+					$offset = $end + 1;
+				} elseif ( $count > 0 ) {
+					if ( $count > intdiv( $length - $offset, 4 ) ) {
+						return false;
+					}
+					$stack[] = $count * 2;
+					continue;
+				} else {
+					if ( $offset >= $length || '}' !== $data[ $offset ] ) {
+						return false;
+					}
+					++$offset;
+				}
+			} else {
+				return false;
+			}
+
+			while ( $stack ) {
+				$top = count( $stack ) - 1;
+				if ( --$stack[ $top ] > 0 ) {
+					break;
+				}
+				array_pop( $stack );
+				if ( $offset >= $length || '}' !== $data[ $offset ] ) {
+					return false;
+				}
+				++$offset;
+			}
+			if ( ! $stack ) {
+				return $offset === $length;
+			}
+		}
 	}
 
 	/**
 	 * Work out the replacement for each key of a container.
 	 *
-	 * Log entries produced while replacing the keys are kept apart from the
-	 * value log, so that they can be committed only once the container
-	 * accepts the renames (see commit_key_logs()).
+	 * Log entries and replacement counts produced while replacing the keys are
+	 * kept apart from the value log, so that they can be committed only once
+	 * the container accepts the renames (see commit_key_logs()).
 	 *
 	 * @param array<int|string> $keys            The keys or property names.
 	 * @param int               $recursion_level Current recursion depth.
@@ -368,8 +548,11 @@ class SearchReplacer {
 		$renames  = array();
 		$key_logs = array();
 		foreach ( $keys as $key ) {
-			$mark            = count( $this->log_data );
-			$renames[ $key ] = $this->replace_key( $key, $recursion_level );
+			$mark              = count( $this->log_data );
+			$replacements_mark = $this->replacements;
+			$renames[ $key ]   = $this->replace_key( $key, $recursion_level );
+			// Only count key replacements once the container accepts them.
+			$this->replacements = $replacements_mark;
 			// Move only the entries appended for this key out of the value log,
 			// instead of rebuilding the whole log for every key.
 			$pending  = array();
@@ -383,7 +566,7 @@ class SearchReplacer {
 	}
 
 	/**
-	 * Append the log entries of the keys whose renames were accepted.
+	 * Record accepted key renames and append their log entries.
 	 *
 	 * Called once the container has accepted its renames and before recursing
 	 * into its values, so entries stay in order without splicing and copying
@@ -395,13 +578,13 @@ class SearchReplacer {
 	 * @return void
 	 */
 	private function commit_key_logs( $renames, $key_logs ) {
-		if ( ! $this->logging ) {
-			return;
-		}
 		foreach ( $renames as $key => $new_key ) {
 			if ( $new_key !== $key ) {
-				foreach ( $key_logs[ $key ] as $entry ) {
-					$this->log_data[] = $entry;
+				++$this->replacements;
+				if ( $this->logging ) {
+					foreach ( $key_logs[ $key ] as $entry ) {
+						$this->log_data[] = $entry;
+					}
 				}
 			}
 		}
@@ -569,6 +752,9 @@ class SearchReplacer {
 			}
 			foreach ( $renames as $key => $new_key ) {
 				if ( isset( $readonly[ $key ] ) ) {
+					continue;
+				}
+				if ( $is_array_access && $new_key === $key && $values[ $key ] === $originals[ $key ] ) {
 					continue;
 				}
 				if ( $is_array_access ) {
