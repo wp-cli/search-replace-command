@@ -91,6 +91,39 @@ Feature: Test search-replace --callback option
     And the return code should be 1
 
   @require-mysql
+  Scenario: Empty or falsy callback values fail instead of running a literal replacement
+    Given a WP install
+    And I run `wp post create --post_title='foo bar' --porcelain`
+    And save STDOUT as {POST_ID}
+
+    When I try `wp search-replace 'foo' 'ignored' wp_posts --callback=''`
+    Then STDERR should be:
+      """
+      Error: The callback function does not exist. Skipping operation.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace 'foo' 'ignored' wp_posts --callback='0'`
+    Then STDERR should be:
+      """
+      Error: The callback function does not exist. Skipping operation.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace 'foo' 'foo' wp_posts --callback=''`
+    Then STDERR should be:
+      """
+      Error: The callback function does not exist. Skipping operation.
+      """
+    And the return code should be 1
+
+    When I run `wp post get {POST_ID} --field=title`
+    Then STDOUT should be:
+      """
+      foo bar
+      """
+
+  @require-mysql
   Scenario: Search replace with callback requires precise mode
     Given a WP install
     And a callback-function.php file:
@@ -328,4 +361,175 @@ Feature: Test search-replace --callback option
       wp_posts.post_title:{POST_ID}
       < foo b
       > BAZ b
+      """
+
+  @require-mysql
+  Scenario: Callback does not run inside an internal batch transaction
+    Given a WP install
+    And a wp-content/mu-plugins/track-tx.php file:
+      """
+      <?php
+      add_filter(
+        'query',
+        function ( $query ) {
+          if ( 0 === stripos( ltrim( $query ), 'START TRANSACTION' ) ) {
+            file_put_contents( ABSPATH . 'tx-started.log', $query . "\n", FILE_APPEND );
+          }
+          return $query;
+        }
+      );
+      """
+    And a callback-tx.php file:
+      """
+      <?php
+      function tx_callback( $data, $replacement, $search_regex, $opts ) {
+        global $wpdb;
+        if ( 'foo1' === $data ) {
+          return 'bar1';
+        }
+        if ( 'foo2' === $data ) {
+          // Runs after row 1 was updated, where a batch transaction would already be open.
+          $wpdb->query( 'INSERT INTO wp_cb_side_effects VALUES (2)' );
+          return 'dup';
+        }
+        // Row 3 collides with row 2's UNIQUE value and fails the UPDATE.
+        return 'dup';
+      }
+      """
+    And I run `wp db query "CREATE TABLE wp_cb_tx ( id INT NOT NULL PRIMARY KEY, val VARCHAR(50) NOT NULL UNIQUE ) ENGINE=InnoDB"`
+    And I run `wp db query "CREATE TABLE wp_cb_side_effects ( id INT NOT NULL PRIMARY KEY ) ENGINE=InnoDB"`
+    And I run `wp db query "INSERT INTO wp_cb_tx VALUES (1, 'foo1'), (2, 'foo2'), (3, 'foo3')"`
+
+    When I try `wp search-replace 'foo' 'ignored' wp_cb_tx --all-tables --include-columns=val --callback='tx_callback' --require=callback-tx.php`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      Error updating column 'val' in table 'wp_cb_tx'
+      """
+    And the tx-started.log file should not exist
+
+    When I run `wp db query "SELECT CONCAT_WS('|', id, val) FROM wp_cb_tx ORDER BY id" --skip-column-names`
+    Then STDOUT should be:
+      """
+      1|bar1
+      2|dup
+      3|foo3
+      """
+
+    When I run `wp db query "SELECT id FROM wp_cb_side_effects" --skip-column-names`
+    Then STDOUT should be:
+      """
+      2
+      """
+
+  @require-mysql
+  Scenario: Invalid callback return values stop in-process WP_CLI::runcommand()
+    Given a WP install
+    And a callback-in-process.php file:
+      """
+      <?php
+      global $wpdb, $cb_mode;
+      function stop_callback( $data ) {
+        global $cb_mode;
+        if ( 'cbtok 1' === $data ) {
+          return 'DONE 1';
+        }
+        if ( 'false' === $cb_mode ) {
+          return false;
+        }
+        if ( 'wp_error' === $cb_mode ) {
+          return new WP_Error( 'cb_fail', 'bad value' );
+        }
+        return 123;
+      }
+
+      update_option( 'cb_stop_a', array( 'cbtok 1', 'cbtok 2' ), false );
+      update_option( 'cb_stop_b', 'cbtok 3', false );
+
+      foreach ( array( 'false', 'wp_error', 'int' ) as $cb_mode ) {
+        $result = WP_CLI::runcommand(
+          "search-replace 'cbtok' 'ignored' wp_options --include-columns=option_value --callback='stop_callback'",
+          array(
+            'launch'     => false,
+            'exit_error' => false,
+            'return'     => 'all',
+          )
+        );
+        echo $cb_mode, '|', $result->return_code, '|', $result->stderr, "\n";
+      }
+
+      echo $wpdb->get_var( "SELECT option_value FROM {$wpdb->options} WHERE option_name = 'cb_stop_a'" ), "\n";
+      echo $wpdb->get_var( "SELECT option_value FROM {$wpdb->options} WHERE option_name = 'cb_stop_b'" ), "\n";
+      """
+
+    When I run `wp eval-file callback-in-process.php`
+    Then STDOUT should be:
+      """
+      false|1|Error: The callback function returned false. Stopping operation.
+      wp_error|1|Error: The callback function threw an error. Stopping operation. bad value
+      int|1|Error: The callback function did not return a string. Stopping operation.
+      a:2:{i:0;s:7:"cbtok 1";i:1;s:7:"cbtok 2";}
+      cbtok 3
+      """
+
+  @require-mysql
+  Scenario: Exceptions and Errors thrown by the callback abort instead of being swallowed
+    Given a WP install
+    And a callback-throw.php file:
+      """
+      <?php
+      function throwing_exception_callback( $data ) {
+        if ( 'cbtok 2' === $data ) {
+          throw new Exception( 'callback boom' );
+        }
+        return 'DONE';
+      }
+      function throwing_error_callback( $data ) {
+        if ( 'cbtok 2' === $data ) {
+          throw new TypeError( 'callback type error' );
+        }
+        return 'DONE';
+      }
+      """
+    And a setup-callback-throw.php file:
+      """
+      <?php
+      update_option( 'cb_throw_arr', array( 'cbtok 1', 'cbtok 2' ), false );
+      update_option( 'cb_throw_obj', (object) array( 'first' => 'cbtok 1', 'second' => 'cbtok 2' ), false );
+      update_option( 'cb_throw_plain', 'cbtok 3', false );
+      """
+    And a check-callback-throw.php file:
+      """
+      <?php
+      global $wpdb;
+      foreach ( array( 'cb_throw_arr', 'cb_throw_obj', 'cb_throw_plain' ) as $name ) {
+        echo $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) ), "\n";
+      }
+      """
+    And I run `wp eval-file setup-callback-throw.php`
+
+    When I try `wp search-replace 'cbtok' 'ignored' wp_options --include-columns=option_value --callback='throwing_exception_callback' --require=callback-throw.php`
+    Then the return code should not be 0
+    And STDOUT should not contain:
+      """
+      Success:
+      """
+
+    When I try `wp search-replace 'cbtok' 'ignored' wp_options --include-columns=option_value --where="options:option_value:option_name='cb_throw_obj'" --callback='throwing_error_callback' --require=callback-throw.php`
+    Then the return code should not be 0
+    And STDERR should not contain:
+      """
+      Skipping an inconvertible serialized object
+      """
+    And STDOUT should not contain:
+      """
+      Success:
+      """
+
+    When I run `wp eval-file check-callback-throw.php`
+    Then STDOUT should be:
+      """
+      a:2:{i:0;s:7:"cbtok 1";i:1;s:7:"cbtok 2";}
+      O:8:"stdClass":2:{s:5:"first";s:7:"cbtok 1";s:6:"second";s:7:"cbtok 2";}
+      cbtok 3
       """

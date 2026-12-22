@@ -445,15 +445,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$this->exclude_revisions = ! Utils\get_flag_value( $assoc_args, 'revisions', true );
 
 		// A callback may still change the matching strings, so only skip without one.
-		if ( $old === $new && ! $this->regex && ! $this->callback ) {
+		if ( $old === $new && ! $this->regex && false === $this->callback ) {
 			WP_CLI::warning( "Replacement value '{$old}' is identical to search value '{$new}'. Skipping operation." );
 			WP_CLI::halt( 0 );
 		}
 
-		if ( $this->callback ) {
+		if ( false !== $this->callback ) {
 			// We must load WordPress as the function may depend on it.
 			WP_CLI::get_runner()->load_wordpress();
-			if ( ! function_exists( $this->callback ) ) {
+			if ( ! is_string( $this->callback ) || ! function_exists( $this->callback ) ) {
 				WP_CLI::error( 'The callback function does not exist. Skipping operation.' );
 			}
 
@@ -705,6 +705,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 					// When the regex triggers an error, we should fall back to PHP
 					if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
 						$serial_row = true;
+					} elseif ( $clauses && $wpdb->last_error ) {
+						$error = $wpdb->last_error;
+						self::drop_tables( $key_tables );
+						WP_CLI::error( sprintf( "Error selecting the rows of column '%s' in table '%s': %s", $col, $table, $error ) );
 					}
 				}
 
@@ -911,6 +915,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$count = (int) $wpdb->query( $wpdb->prepare( "UPDATE $table_sql SET $col_sql = REPLACE($col_sql, %s, %s)", $old, $new ) . $where );
 			}
 			if ( $wpdb->last_error ) {
+				$errno = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? (int) $wpdb->dbh->errno : 0;
+				// MySQL error 1093: a single-column --where subquery referencing the target table
+				// passes SELECT and --dry-run, then fails the live UPDATE.
+				if ( $clauses && 1093 === $errno ) {
+					WP_CLI::error( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+				}
 				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
 			}
 		}
@@ -967,9 +977,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$inline_max_bytes      = 16384; // 16 KiB inline fetch threshold to avoid N+1 SELECT queries while bounding memory.
 		$tx_max_row_bytes      = 262144; // 256 KiB single-row cap for batched transaction writes.
 		$tx_max_batch_bytes    = 2097152; // 2 MiB cumulative writeset cap per transaction batch.
-		$can_use_tx            = ! $this->dry_run && self::can_start_transaction();
-		$pk_count              = count( $primary_keys );
-		$inline_select_cols    = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
+		// Do not run arbitrary callback code inside an internal batch transaction.
+		$can_use_tx         = ! $this->dry_run && false === $this->callback && self::can_start_transaction();
+		$pk_count           = count( $primary_keys );
+		$inline_select_cols = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
 
 		while ( true ) {
 			$wpdb->last_error = '';
@@ -1307,9 +1318,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$included = empty( $this->include_columns ) || in_array( $col, $this->include_columns, true ) || in_array( $table . '.' . $col, $this->include_columns, true );
 
 		// A --where specification that names columns restricts this table to those columns,
-		// in addition to the columns from --include-columns.
+		// intersected with --include-columns when given.
 		if ( isset( $this->where[ $table ] ) && ! isset( $this->where[ $table ]['*'] ) ) {
-			return isset( $this->where[ $table ][ $col ] ) || ( ! empty( $this->include_columns ) && $included );
+			return $included && isset( $this->where[ $table ][ $col ] );
 		}
 
 		return $included;
@@ -1861,7 +1872,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @param string[]      $log_new_data Array of the same data strings after replacements.
 	 */
 	private function log_php_diff( $col, $keys, $table, $old, $new, $log_data, $log_new_data = array() ) {
-		if ( $this->callback ) {
+		if ( false !== $this->callback ) {
 			// The callback may return anything, so log what it actually returned
 			// instead of simulating an ordinary replacement (and never call it again).
 			$old_bits = array();
@@ -2092,8 +2103,19 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 */
 	private function develop_where_specs( $str_specs ) {
 		global $wpdb;
-		$clauses = [];
-		foreach ( self::split_where_specs( (string) $str_specs ) as $spec ) {
+
+		if ( null === $str_specs ) {
+			return [];
+		}
+
+		$specs = self::split_where_specs( (string) $str_specs );
+		if ( ! $specs ) {
+			WP_CLI::error( 'Invalid --where specification: no condition given. Expected format: <table>[,table]:[column,...]:<SQL-condition>.' );
+		}
+
+		$registered_tables = $wpdb->tables( 'all', true );
+		$clauses           = [];
+		foreach ( $specs as $spec ) {
 			$parts = array_map( 'trim', explode( ':', $spec, 3 ) );
 			if ( count( $parts ) < 3 ) {
 				WP_CLI::error( "Invalid --where specification '{$spec}'. Expected format: <table>[,table]:[column,...]:<SQL-condition>." );
@@ -2104,9 +2126,13 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( ! $tables ) {
 				WP_CLI::error( "Invalid --where specification '{$spec}': no table given." );
 			}
+			if ( '' === $conditions ) {
+				WP_CLI::error( "Invalid --where specification '{$spec}': no condition given." );
+			}
 			foreach ( $tables as $table ) {
+				$resolved_table = $registered_tables[ $table ] ?? $table;
 				foreach ( $cols as $col ) {
-					$clauses[ empty( $wpdb->{$table} ) ? $table : $wpdb->{$table} ][ $col ][] = $conditions;
+					$clauses[ $resolved_table ][ $col ][] = $conditions;
 				}
 			}
 		}

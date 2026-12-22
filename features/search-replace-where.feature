@@ -438,6 +438,48 @@ Feature: Test search-replace --where option
       """
     And the return code should be 1
 
+    When I try `wp search-replace foo bar --where=''`
+    Then STDERR should be:
+      """
+      Error: Invalid --where specification: no condition given. Expected format: <table>[,table]:[column,...]:<SQL-condition>.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where='   '`
+    Then STDERR should be:
+      """
+      Error: Invalid --where specification: no condition given. Expected format: <table>[,table]:[column,...]:<SQL-condition>.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where=';'`
+    Then STDERR should be:
+      """
+      Error: Invalid --where specification: no condition given. Expected format: <table>[,table]:[column,...]:<SQL-condition>.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where='' --export=out.sql`
+    Then STDERR should be:
+      """
+      Error: Invalid --where specification: no condition given. Expected format: <table>[,table]:[column,...]:<SQL-condition>.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where='posts::'`
+    Then STDERR should be:
+      """
+      Error: Invalid --where specification 'posts::': no condition given.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where='posts:post_title:   '`
+    Then STDERR should be:
+      """
+      Error: Invalid --where specification 'posts:post_title:': no condition given.
+      """
+    And the return code should be 1
+
     When I run `wp post get {POST_ID} --field=title`
     Then STDOUT should be:
       """
@@ -737,3 +779,177 @@ Feature: Test search-replace --where option
       Error: You cannot supply --where or --no-revisions together with --export.
       """
     And the return code should be 1
+
+  @require-mysql
+  Scenario: Column-scoped where is intersected with --include-columns
+    Given a WP install
+    And I run `wp post create --post_title='Title1 foo' --post_content='Content1 foo' --post_status='publish' --porcelain`
+    And save STDOUT as {POST1_ID}
+    And I run `wp post create --post_title='Title2 foo' --post_content='Content2 foo' --post_status='draft' --porcelain`
+    And save STDOUT as {POST2_ID}
+    And I run `wp option add test_where_opt 'Option foo'`
+
+    # Disjoint --include-columns must not trigger an unfiltered update of post_content.
+    When I run `wp search-replace foo bar --where='posts:post_title:ID={POST1_ID}' --include-columns=post_content`
+    Then STDOUT should contain:
+      """
+      Success: Made 0 replacements.
+      """
+
+    # Overlapping --include-columns must only update the column covered by --where, on matching rows.
+    When I run `wp search-replace foo bar --where='posts:post_title:ID={POST1_ID}' --include-columns=post_title,post_content`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp post get {POST1_ID} --field=title`
+    Then STDOUT should be:
+      """
+      Title1 bar
+      """
+
+    When I run `wp post get {POST1_ID} --field=content`
+    Then STDOUT should be:
+      """
+      Content1 foo
+      """
+
+    When I run `wp post get {POST2_ID} --field=title`
+    Then STDOUT should be:
+      """
+      Title2 foo
+      """
+
+    When I run `wp post get {POST2_ID} --field=content`
+    Then STDOUT should be:
+      """
+      Content2 foo
+      """
+
+    # --include-columns restricts multi-column and multi-table --where specifications.
+    When I run `wp search-replace foo baz --where='posts:post_content,post_title:ID={POST2_ID};options:option_value:option_name="test_where_opt"' --include-columns=post_title`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+
+    When I run `wp post get {POST2_ID} --field=title`
+    Then STDOUT should be:
+      """
+      Title2 baz
+      """
+
+    When I run `wp post get {POST2_ID} --field=content`
+    Then STDOUT should be:
+      """
+      Content2 foo
+      """
+
+    When I run `wp option get test_where_opt`
+    Then STDOUT should be:
+      """
+      Option foo
+      """
+
+  @require-mysql
+  Scenario: A failed single-column where clause aborts with an error
+    Given a WP install
+    And I run `wp post create --post_title='Parent foo' --porcelain`
+    And save STDOUT as {PARENT_ID}
+    And I run `wp post create --post_title='Child foo' --post_parent={PARENT_ID} --porcelain`
+    And save STDOUT as {CHILD_ID}
+
+    When I try `wp search-replace foo bar --where='posts:post_title:no_such_column = 1'`
+    Then STDERR should contain:
+      """
+      Error: Error selecting the rows of column 'post_title' in table 'wp_posts':
+      """
+    And STDERR should contain:
+      """
+      no_such_column
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where='posts:post_title:no_such_column = 1' --dry-run`
+    Then STDERR should contain:
+      """
+      Error: Error selecting the rows of column 'post_title' in table 'wp_posts':
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --where='posts:post_title:no_such_column = 1' --precise`
+    Then STDERR should contain:
+      """
+      Error: Error selecting the rows of column 'post_title' in table 'wp_posts':
+      """
+    And the return code should be 1
+
+    # A self-referencing subquery passes SELECT, then fails the live UPDATE with MySQL error 1093.
+    When I try `wp search-replace foo bar --where='posts:post_title:ID IN (SELECT post_parent FROM wp_posts)'`
+    Then STDERR should contain:
+      """
+      Error: Error updating column 'post_title' in table 'wp_posts':
+      """
+    And the return code should be 1
+
+    When I run `wp post get {PARENT_ID} --field=title`
+    Then STDOUT should be:
+      """
+      Parent foo
+      """
+
+    When I run `wp post get {CHILD_ID} --field=title`
+    Then STDOUT should be:
+      """
+      Child foo
+      """
+
+  @require-mysql
+  Scenario: Where resolves only registered wpdb table aliases, not arbitrary wpdb properties
+    Given a WP install
+    And a setup-wpdb-prop-tables.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->query( 'CREATE TABLE `tables` ( id INT NOT NULL PRIMARY KEY, val TEXT )' );
+      $wpdb->query( "INSERT INTO `tables` VALUES (1, 'one foo'), (2, 'two foo')" );
+      $wpdb->query( 'CREATE TABLE `prefix` ( id INT NOT NULL PRIMARY KEY, val TEXT )' );
+      $wpdb->query( "INSERT INTO `prefix` VALUES (1, 'one foo'), (2, 'two foo')" );
+      """
+    And a check-wpdb-prop-tables.php file:
+      """
+      <?php
+      global $wpdb;
+      foreach ( array( 'tables', 'prefix' ) as $table ) {
+        $rows = $wpdb->get_col( "SELECT CONCAT_WS('|', id, val) FROM `{$table}` ORDER BY id" );
+        foreach ( $rows as $row ) {
+          echo $table, ':', $row, "\n";
+        }
+      }
+      """
+    And I run `wp post create --post_title='Post foo' --porcelain`
+    And save STDOUT as {POST_ID}
+    And I run `wp eval-file setup-wpdb-prop-tables.php`
+
+    When I run `wp search-replace foo bar --all-tables --where='tables::id=1;prefix::id=1'`
+    Then STDOUT should contain:
+      """
+      Success: Made 2 replacements.
+      """
+    And STDERR should be empty
+
+    When I run `wp eval-file check-wpdb-prop-tables.php`
+    Then STDOUT should be:
+      """
+      tables:1|one bar
+      tables:2|two foo
+      prefix:1|one bar
+      prefix:2|two foo
+      """
+
+    When I run `wp post get {POST_ID} --field=title`
+    Then STDOUT should be:
+      """
+      Post foo
+      """
