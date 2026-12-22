@@ -2146,11 +2146,19 @@ Feature: Do global search/replace
       """
     And STDOUT should contain:
       """
+      https://old.example.com/inner
+      """
+    And STDOUT should contain:
+      """
       https://new.example.com/value
       """
     And STDOUT should not contain:
       """
       https://new.example.com/key
+      """
+    And STDOUT should not contain:
+      """
+      https://new.example.com/inner
       """
 
   @require-mysql
@@ -2380,7 +2388,7 @@ Feature: Do global search/replace
       """
     And STDOUT should contain:
       """
-      s:3:"new";s:2:"v3";}
+      O:8:"stdClass":3:{s:1:"8";s:2:"v1";s:2:"08";s:2:"v2";s:3:"new";s:2:"v3";}
       """
     And STDOUT should not contain:
       """
@@ -2653,14 +2661,27 @@ Feature: Do global search/replace
     And a wp-content/mu-plugins/recurse-keys-throwing-unset.php file:
       """
       <?php
-      class Recurse_Keys_Throwing_Unset_Test extends ArrayObject {
+      class Recurse_Keys_Throwing_Unset_Test implements IteratorAggregate {
+          public $items              = array();
           public static $unset_calls = 0;
+          public function __construct( $items ) {
+              $this->items = $items;
+          }
           #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
+          public function getIterator() {
+              return new ArrayIterator( $this->items );
+          }
+          public function &__get( $key ) {
+              return $this->items[ $key ];
+          }
+          public function __set( $key, $value ) {
+              $this->items[ $key ] = $value;
+          }
+          public function __unset( $key ) {
               if ( 2 === ++self::$unset_calls ) {
                   throw new Exception( 'second removal failed' );
               }
-              parent::offsetUnset( $key );
+              unset( $this->items[ $key ] );
           }
       }
       if ( class_exists( 'WP_CLI' ) ) {
@@ -2689,6 +2710,14 @@ Feature: Do global search/replace
 
     When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
     Then the return code should be 0
+    And STDERR should contain:
+      """
+      the whole value was left unchanged
+      """
+    And STDERR should contain:
+      """
+      second removal failed
+      """
 
     When I run `wp eval-file check-recurse-keys-throwing-unset.php`
     Then STDOUT should be:
@@ -2701,49 +2730,58 @@ Feature: Do global search/replace
       """
 
   @require-mysql
-  Scenario: Leave the stored value unchanged when an immutable offset sits between renamed offsets with --recurse-keys
+  Scenario: Leave the stored value unchanged when writing an immutable property fails after removing renamed properties with --recurse-keys
     Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-immutable-offset.php file:
+    And a wp-content/mu-plugins/recurse-keys-immutable-property.php file:
       """
       <?php
-      class Recurse_Keys_Immutable_Offset_Test extends ArrayObject {
-          #[ReturnTypeWillChange]
-          public function offsetSet( $key, $value ) {
-              if ( 'keep' === $key ) {
-                  throw new Exception( 'keep is immutable' );
-              }
-              parent::offsetSet( $key, $value );
+      class Recurse_Keys_Immutable_Property_Test implements IteratorAggregate {
+          public $items = array();
+          public function __construct( $items ) {
+              $this->items = $items;
           }
           #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
+          public function getIterator() {
+              return new ArrayIterator( $this->items );
+          }
+          public function &__get( $key ) {
+              return $this->items[ $key ];
+          }
+          public function __set( $key, $value ) {
               if ( 'keep' === $key ) {
                   throw new Exception( 'keep is immutable' );
               }
-              parent::offsetUnset( $key );
+              $this->items[ $key ] = $value;
+          }
+          public function __unset( $key ) {
+              if ( 'keep' === $key ) {
+                  throw new Exception( 'keep is immutable' );
+              }
+              unset( $this->items[ $key ] );
           }
       }
       if ( class_exists( 'WP_CLI' ) ) {
           WP_CLI::add_hook(
               'search_replace_unserialize_options',
               function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Immutable_Offset_Test' ] ];
+                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Immutable_Property_Test' ] ];
               }
           );
       }
       """
-    And a setup-recurse-keys-immutable-offset.php file:
+    And a setup-recurse-keys-immutable-property.php file:
       """
       <?php
-      $object = new Recurse_Keys_Immutable_Offset_Test( array( 'oldtok_a' => 'value-a', 'keep' => 'value-keep', 'oldtok_b' => 'value-b' ) );
-      update_option( 'recurse_keys_immutable_offset_test', array( 'item' => $object, 'other' => 'oldtok-other' ), false );
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_immutable_offset_test'" );
+      $object = new Recurse_Keys_Immutable_Property_Test( array( 'keep' => 'value-keep', 'oldtok_a' => 'value-a', 'oldtok_b' => 'value-b' ) );
+      update_option( 'recurse_keys_immutable_property_test', array( 'item' => $object, 'other' => 'oldtok-other' ), false );
+      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_immutable_property_test'" );
       """
-    And a check-recurse-keys-immutable-offset.php file:
+    And a check-recurse-keys-immutable-property.php file:
       """
       <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_immutable_offset_test'" );
+      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_immutable_property_test'" );
       """
-    And I run `wp eval-file setup-recurse-keys-immutable-offset.php`
+    And I run `wp eval-file setup-recurse-keys-immutable-property.php`
     And save STDOUT as {ORIGINAL}
 
     When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
@@ -2752,8 +2790,12 @@ Feature: Do global search/replace
       """
       the whole value was left unchanged
       """
+    And STDERR should contain:
+      """
+      keep is immutable
+      """
 
-    When I run `wp eval-file check-recurse-keys-immutable-offset.php`
+    When I run `wp eval-file check-recurse-keys-immutable-property.php`
     Then STDOUT should be:
       """
       {ORIGINAL}
@@ -2764,15 +2806,28 @@ Feature: Do global search/replace
       """
 
   @require-mysql
-  Scenario: Leave the stored value unchanged when removing an offset throws after removing it with --recurse-keys
+  Scenario: Leave the stored value unchanged when removing a property throws after removing it with --recurse-keys
     Given a WP install
     And a wp-content/mu-plugins/recurse-keys-unset-then-throw.php file:
       """
       <?php
-      class Recurse_Keys_Unset_Then_Throw_Test extends ArrayObject {
+      class Recurse_Keys_Unset_Then_Throw_Test implements IteratorAggregate {
+          public $items = array();
+          public function __construct( $items ) {
+              $this->items = $items;
+          }
           #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
-              parent::offsetUnset( $key );
+          public function getIterator() {
+              return new ArrayIterator( $this->items );
+          }
+          public function &__get( $key ) {
+              return $this->items[ $key ];
+          }
+          public function __set( $key, $value ) {
+              $this->items[ $key ] = $value;
+          }
+          public function __unset( $key ) {
+              unset( $this->items[ $key ] );
               if ( 'oldtok_b' === $key ) {
                   throw new Exception( 'removed oldtok_b, then failed' );
               }
@@ -2808,6 +2863,10 @@ Feature: Do global search/replace
       """
       the whole value was left unchanged
       """
+    And STDERR should contain:
+      """
+      removed oldtok_b, then failed
+      """
 
     When I run `wp eval-file check-recurse-keys-unset-then-throw.php`
     Then STDOUT should be:
@@ -2826,11 +2885,11 @@ Feature: Do global search/replace
       """
       <?php
       class Recurse_Keys_Readonly_Parent_Test {
-          public readonly string $label;
           public $child;
+          public readonly string $label;
           public function __construct( $label, $child ) {
-              $this->label = $label;
               $this->child = $child;
+              $this->label = $label;
           }
       }
       if ( class_exists( 'WP_CLI' ) ) {
@@ -2881,9 +2940,22 @@ Feature: Do global search/replace
     And a wp-content/mu-plugins/recurse-keys-failing-log.php file:
       """
       <?php
-      class Recurse_Keys_Failing_Log_Test extends ArrayObject {
+      class Recurse_Keys_Failing_Log_Test implements IteratorAggregate {
+          public $items = array();
+          public function __construct( $items ) {
+              $this->items = $items;
+          }
           #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
+          public function getIterator() {
+              return new ArrayIterator( $this->items );
+          }
+          public function &__get( $key ) {
+              return $this->items[ $key ];
+          }
+          public function __set( $key, $value ) {
+              $this->items[ $key ] = $value;
+          }
+          public function __unset( $key ) {
               throw new Exception( 'removal failed' );
           }
       }
@@ -2907,6 +2979,10 @@ Feature: Do global search/replace
 
     When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys --log`
     Then the return code should be 0
+    And STDERR should contain:
+      """
+      the whole value was left unchanged
+      """
     And STDOUT should contain:
       """
       < oldtok/next-row
@@ -2915,7 +2991,204 @@ Feature: Do global search/replace
       """
       oldtok-discarded
       """
+    And STDOUT should not contain:
+      """
+      oldtok_a
+      """
     And STDOUT should contain:
       """
       Success: Made 1 replacement.
+      """
+
+  @require-mysql
+  Scenario: Leave the stored value unchanged when enumerating object properties throws with --recurse-keys
+    Given a WP install
+    And a wp-content/mu-plugins/recurse-keys-throwing-iterator.php file:
+      """
+      <?php
+      class Recurse_Keys_Throwing_Iterator_Test implements IteratorAggregate {
+          #[ReturnTypeWillChange]
+          public function getIterator() {
+              throw new Exception( 'iteration failed' );
+          }
+      }
+      if ( class_exists( 'WP_CLI' ) ) {
+          WP_CLI::add_hook(
+              'search_replace_unserialize_options',
+              function () {
+                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Throwing_Iterator_Test' ] ];
+              }
+          );
+      }
+      """
+    And a setup-recurse-keys-throwing-iterator.php file:
+      """
+      <?php
+      update_option( 'recurse_keys_throwing_iterator_test', array( 'oldtok_sibling' => 'oldtok-value', 'item' => new Recurse_Keys_Throwing_Iterator_Test() ), false );
+      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_throwing_iterator_test'" );
+      """
+    And a check-recurse-keys-throwing-iterator.php file:
+      """
+      <?php
+      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_throwing_iterator_test'" );
+      """
+    And I run `wp eval-file setup-recurse-keys-throwing-iterator.php`
+    And save STDOUT as {ORIGINAL}
+
+    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      the whole value was left unchanged
+      """
+    And STDERR should contain:
+      """
+      iteration failed
+      """
+
+    When I run `wp eval-file check-recurse-keys-throwing-iterator.php`
+    Then STDOUT should be:
+      """
+      {ORIGINAL}
+      """
+
+  @require-mysql
+  Scenario: Serialized string keys keep valid lengths and skip disallowed classes with --recurse-keys
+    Given a WP install
+    And a setup-recurse-keys-serialized-key.php file:
+      """
+      <?php
+      $class          = 'Recurse_Keys_Disallowed';
+      $disallowed_key = sprintf( 'O:%d:"%s":1:{s:1:"x";s:6:"oldtok";}', strlen( $class ), $class );
+      update_option(
+          'recurse_keys_serialized_key_test',
+          array(
+              serialize( array( 'oldtok' ) )             => 1,
+              serialize( array( 'oldtok' => 'oldtok' ) ) => 2,
+              $disallowed_key                            => 3,
+          ),
+          false
+      );
+      """
+    And a check-recurse-keys-serialized-key.php file:
+      """
+      <?php
+      $value = get_option( 'recurse_keys_serialized_key_test' );
+      foreach ( array_keys( $value ) as $key ) {
+          echo $key, "\n";
+      }
+      """
+    And I run `wp eval-file setup-recurse-keys-serialized-key.php`
+
+    When I try `wp search-replace 'oldtok' 'newlongertok' wp_options --include-columns=option_value --recurse-keys`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      Skipping an uninitialized class "Recurse_Keys_Disallowed"
+      """
+
+    When I run `wp eval-file check-recurse-keys-serialized-key.php`
+    Then STDOUT should be:
+      """
+      a:1:{i:0;s:12:"newlongertok";}
+      a:1:{s:12:"newlongertok";s:12:"newlongertok";}
+      O:23:"Recurse_Keys_Disallowed":1:{s:1:"x";s:6:"oldtok";}
+      """
+
+  Scenario: Subclasses of known ArrayAccess containers keep their original offsets with --recurse-keys
+    Given a WP install
+    And a recurse-keys-arrayobject-subclass.php file:
+      """
+      <?php
+      class Recurse_Keys_Lowercase_ArrayObject extends ArrayObject {
+          #[ReturnTypeWillChange]
+          public function offsetExists( $key ) {
+              return parent::offsetExists( is_string( $key ) ? strtolower( $key ) : $key );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetGet( $key ) {
+              return parent::offsetGet( is_string( $key ) ? strtolower( $key ) : $key );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetSet( $key, $value ) {
+              parent::offsetSet( is_string( $key ) ? strtolower( $key ) : $key, $value );
+          }
+          #[ReturnTypeWillChange]
+          public function offsetUnset( $key ) {
+              parent::offsetUnset( is_string( $key ) ? strtolower( $key ) : $key );
+          }
+      }
+      class Recurse_Keys_Dropping_ArrayObject extends ArrayObject {
+          #[ReturnTypeWillChange]
+          public function offsetSet( $key, $value ) {
+              if ( 'NEW' === $key ) {
+                  return;
+              }
+              parent::offsetSet( $key, $value );
+          }
+      }
+      $allowed = array( 'ArrayObject', 'Recurse_Keys_Lowercase_ArrayObject', 'Recurse_Keys_Dropping_ArrayObject' );
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () use ( $allowed ) {
+              return array( 'allowed_classes' => $allowed );
+          }
+      );
+      $replacer = new \WP_CLI\SearchReplacer( 'old', 'NEW', true, false, '', '/', false, -1, true );
+      $exact    = unserialize( $replacer->run( serialize( new ArrayObject( array( 'old' => 'v1' ) ) ) ), array( 'allowed_classes' => $allowed ) );
+      $lower    = unserialize( $replacer->run( serialize( new Recurse_Keys_Lowercase_ArrayObject( array( 'old' => 'v1', 'new' => 'v2', 'other' => 'old-val' ) ) ) ), array( 'allowed_classes' => $allowed ) );
+      $dropping = unserialize( $replacer->run( serialize( new Recurse_Keys_Dropping_ArrayObject( array( 'old' => 'v1' ) ) ) ), array( 'allowed_classes' => $allowed ) );
+      echo json_encode( $exact->getArrayCopy() ), "\n";
+      echo json_encode( $lower->getArrayCopy() ), "\n";
+      echo json_encode( $dropping->getArrayCopy() ), "\n";
+      """
+
+    When I try `wp eval-file recurse-keys-arrayobject-subclass.php`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      Skipping key replacement for an object of class "Recurse_Keys_Lowercase_ArrayObject": its offset semantics are unknown.
+      """
+    And STDERR should contain:
+      """
+      Skipping key replacement for an object of class "Recurse_Keys_Dropping_ArrayObject": its offset semantics are unknown.
+      """
+    And STDOUT should be:
+      """
+      {"NEW":"v1"}
+      {"old":"v1","new":"v2","other":"NEW-val"}
+      {"old":"v1"}
+      """
+
+  # `WpOrg\Requests\Response\Headers` is from Requests 2.0, which was added in 6.2.
+  @require-wp-6.2
+  Scenario: Requests Response Headers offsets are not renamed with --recurse-keys
+    Given a WP install
+    And a recurse-keys-requests-headers.php file:
+      """
+      <?php
+      $allowed = array( 'WpOrg\Requests\Response\Headers' );
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () use ( $allowed ) {
+              return array( 'allowed_classes' => $allowed );
+          }
+      );
+      $headers          = new \WpOrg\Requests\Response\Headers();
+      $headers['x-old'] = 'a';
+      $headers['x-old'] = 'b';
+      $replacer         = new \WP_CLI\SearchReplacer( 'old', 'new', true, false, '', '/', false, -1, true );
+      $result           = unserialize( $replacer->run( serialize( $headers ) ), array( 'allowed_classes' => $allowed ) );
+      echo json_encode( array_keys( $result->getAll() ) );
+      """
+
+    When I try `wp eval-file recurse-keys-requests-headers.php`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      Skipping key replacement for an object of class "WpOrg\Requests\Response\Headers": its offset semantics are unknown.
+      """
+    And STDOUT should be:
+      """
+      ["x-old"]
       """

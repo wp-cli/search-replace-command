@@ -333,18 +333,22 @@ class SearchReplacer {
 	/**
 	 * Replace occurrences of the search string within an array key or property name.
 	 *
-	 * Integer keys are returned unchanged. If the replacement fails (for
-	 * example a PCRE error in regex mode), the original key is kept instead of
-	 * turning it into an empty string.
+	 * Integer keys are returned unchanged. String keys are routed through
+	 * run_recursively() so that keys holding serialized PHP values are
+	 * unserialized and re-serialized with updated lengths, just like values.
+	 * If the replacement fails (for example a PCRE error in regex mode) or
+	 * does not yield a string, the original key is kept instead of turning it
+	 * into an empty string.
 	 *
-	 * @param int|string $key The key or property name.
+	 * @param int|string $key             The key or property name.
+	 * @param int        $recursion_level Current recursion depth.
 	 * @return int|string The replaced key, or the original key.
 	 */
-	private function replace_key( $key ) {
+	private function replace_key( $key, $recursion_level ) {
 		if ( ! is_string( $key ) ) {
 			return $key;
 		}
-		$new_key = $this->replace_string( $key );
+		$new_key = $this->run_recursively( $key, false, $recursion_level + 1 );
 		return is_string( $new_key ) ? $new_key : $key;
 	}
 
@@ -355,16 +359,17 @@ class SearchReplacer {
 	 * value log, so that they can be committed only once the container
 	 * accepts the renames (see commit_key_logs()).
 	 *
-	 * @param array<int|string> $keys The keys or property names.
+	 * @param array<int|string> $keys            The keys or property names.
+	 * @param int               $recursion_level Current recursion depth.
 	 * @return array{0: array<int|string, int|string>, 1: array<int|string, string[]>} Map of original key to
 	 *                                destination key, and the pending log entries for each key.
 	 */
-	private function plan_key_renames( $keys ) {
+	private function plan_key_renames( $keys, $recursion_level ) {
 		$renames  = array();
 		$key_logs = array();
 		foreach ( $keys as $key ) {
 			$mark            = count( $this->log_data );
-			$renames[ $key ] = $this->replace_key( $key );
+			$renames[ $key ] = $this->replace_key( $key, $recursion_level );
 			// Move only the entries appended for this key out of the value log,
 			// instead of rebuilding the whole log for every key.
 			$pending  = array();
@@ -378,24 +383,27 @@ class SearchReplacer {
 	}
 
 	/**
-	 * Add the log entries of the keys that were actually renamed.
+	 * Append the log entries of the keys whose renames were accepted.
+	 *
+	 * Called once the container has accepted its renames and before recursing
+	 * into its values, so entries stay in order without splicing and copying
+	 * earlier entries in the shared log. If a later step in the same run()
+	 * fails, run() discards all log entries recorded for the value.
 	 *
 	 * @param array<int|string, int|string> $renames  Map of original key to destination key.
 	 * @param array<int|string, string[]>   $key_logs Pending log entries for each key.
-	 * @param int                           $position Position in the log at which to insert the entries.
 	 * @return void
 	 */
-	private function commit_key_logs( $renames, $key_logs, $position ) {
-		$accepted = array();
+	private function commit_key_logs( $renames, $key_logs ) {
+		if ( ! $this->logging ) {
+			return;
+		}
 		foreach ( $renames as $key => $new_key ) {
 			if ( $new_key !== $key ) {
 				foreach ( $key_logs[ $key ] as $entry ) {
-					$accepted[] = $entry;
+					$this->log_data[] = $entry;
 				}
 			}
-		}
-		if ( $accepted ) {
-			array_splice( $this->log_data, $position, 0, $accepted );
 		}
 	}
 
@@ -413,19 +421,18 @@ class SearchReplacer {
 	 * @return array The processed array.
 	 */
 	private function replace_array_keys( $data, $recursion_level, $visited_data ) {
-		list( $renames, $key_logs ) = $this->plan_key_renames( array_keys( $data ) );
+		list( $renames, $key_logs ) = $this->plan_key_renames( array_keys( $data ), $recursion_level );
 		if ( $this->has_destination_collision( $renames, false ) ) {
 			\WP_CLI::warning( 'Skipping key replacement for an array: two keys would map onto the same key and a value would be lost.' );
 			$renames = array_combine( array_keys( $renames ), array_keys( $renames ) );
 		}
-		$log_position = count( $this->log_data );
-		$replaced     = array();
+		$this->commit_key_logs( $renames, $key_logs );
+		$replaced = array();
 		foreach ( $data as $key => &$value ) {
 			$value                        = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
 			$replaced[ $renames[ $key ] ] =& $value;
 		}
 		unset( $value );
-		$this->commit_key_logs( $renames, $key_logs, $log_position );
 		return $replaced;
 	}
 
@@ -445,10 +452,10 @@ class SearchReplacer {
 	 * left unchanged instead (see fail_key_replacement()).
 	 *
 	 * ArrayAccess implementations may normalize offsets on write. Offsets are
-	 * only renamed for implementations whose offset semantics are known
+	 * only renamed for exact classes whose offset semantics are known
 	 * (ArrayObject, ArrayIterator and the Requests case-insensitive
-	 * dictionary); for any other ArrayAccess implementation the original
-	 * offsets are kept.
+	 * dictionary, excluding subclasses); for any other ArrayAccess
+	 * implementation the original offsets are kept.
 	 *
 	 * @param object $data            The object to process.
 	 * @param bool   $is_array_access Whether the object implements ArrayAccess.
@@ -458,10 +465,16 @@ class SearchReplacer {
 	 */
 	private function replace_object_property_names( $data, $is_array_access, $recursion_level, $visited_data ) {
 		$keys = array();
-		foreach ( $data as $key => $value ) {
-			$keys[] = $key;
+		try {
+			foreach ( $data as $key => $value ) {
+				$keys[] = $key;
+			}
+		} catch ( \Error $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
+			$this->fail_key_replacement( $data, $exception );
+		} catch ( Exception $exception ) {
+			$this->fail_key_replacement( $data, $exception );
 		}
-		list( $renames, $key_logs ) = $this->plan_key_renames( $keys );
+		list( $renames, $key_logs ) = $this->plan_key_renames( $keys, $recursion_level );
 
 		if ( ! $is_array_access ) {
 			// Property names are always strings, but as keys of $renames numeric
@@ -477,9 +490,13 @@ class SearchReplacer {
 		$case_insensitive = false;
 		$keep_offsets     = false;
 		if ( $is_array_access ) {
-			if ( $data instanceof \WpOrg\Requests\Utility\CaseInsensitiveDictionary || is_a( $data, 'Requests_Utility_CaseInsensitiveDictionary' ) ) {
+			// Match exact classes only: subclasses (such as WpOrg\Requests\Response\Headers
+			// or custom ArrayObject subclasses) may override offset methods to normalize
+			// keys, transform values, or silently ignore writes.
+			$class = get_class( $data );
+			if ( 'WpOrg\Requests\Utility\CaseInsensitiveDictionary' === $class || 'Requests_Utility_CaseInsensitiveDictionary' === $class ) {
 				$case_insensitive = true;
-			} elseif ( ! $data instanceof \ArrayObject && ! $data instanceof \ArrayIterator ) {
+			} elseif ( ArrayObject::class !== $class && \ArrayIterator::class !== $class ) {
 				$keep_offsets = true;
 			}
 		}
@@ -536,8 +553,8 @@ class SearchReplacer {
 			}
 
 			// Stage all processed values before touching the object.
-			$log_position = count( $this->log_data );
-			$values       = array();
+			$this->commit_key_logs( $renames, $key_logs );
+			$values = array();
 			foreach ( $renames as $key => $new_key ) {
 				$values[ $key ] = $this->run_recursively( $originals[ $key ], false, $recursion_level + 1, $visited_data );
 				if ( isset( $readonly[ $key ] ) && $values[ $key ] !== $originals[ $key ] ) {
@@ -566,12 +583,11 @@ class SearchReplacer {
 		} catch ( \Error $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
 			$this->fail_key_replacement( $data, $exception );
 		} catch ( Exception $exception ) {
-			// ArrayAccess implementations may throw any exception, for example
-			// from offsetUnset().
+			// Custom objects (e.g. ArrayAccess implementations or magic methods)
+			// may throw any exception, for example from offsetSet() or __unset().
 			$this->fail_key_replacement( $data, $exception );
 		}
 
-		$this->commit_key_logs( $renames, $key_logs, $log_position );
 		return $data;
 	}
 
