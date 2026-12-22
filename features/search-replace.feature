@@ -1523,7 +1523,13 @@ Feature: Do global search/replace
     And I run `wp db query "CREATE TABLE wp_sr_key_test ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
     And I run `wp db query "INSERT INTO wp_sr_key_test (id, url) VALUES ('001', 'https://old.example/foo'), ('1abc', 'https://old.example/baz');"`
     # Give row '1' a value over the 16 KiB inline fetch threshold so it hits the per-row WHERE lookup.
-    And I run `wp eval 'global $wpdb; $wpdb->insert( "wp_sr_key_test", array( "id" => "1", "url" => "https://old.example/bar-" . str_repeat( "x", 20000 ) ), array( "%s", "%s" ) );'`
+    And an insert-oversized-row.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->insert( 'wp_sr_key_test', array( 'id' => '1', 'url' => 'https://old.example/bar-' . str_repeat( 'x', 20000 ) ), array( '%s', '%s' ) );
+      """
+    And I run `wp eval-file insert-oversized-row.php`
 
     When I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_test --all-tables-with-prefix --include-columns=url --precise`
     Then STDOUT should contain:
@@ -1611,8 +1617,22 @@ Feature: Do global search/replace
       """
 
     # Cross the 500-row chunk boundary on the integer-looking key '1' so the cursor comparison is exercised.
+    Given an insert-paged-rows.php file:
+      """
+      <?php
+      global $wpdb;
+      $values = array();
+      for ( $i = 1; $i <= 499; $i++ ) {
+          $values[] = sprintf( "('%04d', 'https://old.example/%d')", $i, $i );
+      }
+      $values[] = "('1', 'https://old.example/one')";
+      $values[] = "('1abc', 'https://old.example/after')";
+      foreach ( array_chunk( $values, 200 ) as $chunk ) {
+          $wpdb->query( 'INSERT INTO wp_sr_key_paged (id, url) VALUES ' . implode( ',', $chunk ) );
+      }
+      """
     When I run `wp db query "CREATE TABLE wp_sr_key_paged ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
-    And I run `wp eval 'global $wpdb; $values = array(); for ( $i = 1; $i <= 499; $i++ ) { $values[] = sprintf( "(\x27%04d\x27, \x27https://old.example/%d\x27)", $i, $i ); } $values[] = "(\x271\x27, \x27https://old.example/one\x27)"; $values[] = "(\x271abc\x27, \x27https://old.example/after\x27)"; foreach ( array_chunk( $values, 200 ) as $chunk ) { $wpdb->query( "INSERT INTO wp_sr_key_paged (id, url) VALUES " . implode( ",", $chunk ) ); }'`
+    And I run `wp eval-file insert-paged-rows.php`
     And I run `wp search-replace 'https://old.example' 'https://new.example' wp_sr_key_paged --all-tables-with-prefix --include-columns=url --precise --dry-run`
     Then STDOUT should contain:
       """
