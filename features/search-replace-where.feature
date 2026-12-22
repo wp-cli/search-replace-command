@@ -939,12 +939,12 @@ Feature: Test search-replace --where option
       """
       <?php
       global $wpdb;
-      $wpdb->query( 'CREATE TABLE wp_items ( id INT NOT NULL PRIMARY KEY, body TEXT )' );
+      $wpdb->query( 'CREATE TABLE wp_items ( id INT NOT NULL PRIMARY KEY, body TEXT, eligible INT NOT NULL DEFAULT 1 )' );
       $values = array();
       for ( $i = 1; $i <= 505; $i++ ) {
-        $values[] = "({$i}, 'foo')";
+        $values[] = "({$i}, 'foo', 1)";
       }
-      $wpdb->query( 'INSERT INTO wp_items (id, body) VALUES ' . implode( ',', $values ) );
+      $wpdb->query( 'INSERT INTO wp_items (id, body, eligible) VALUES ' . implode( ',', $values ) );
       """
     And I run `wp eval-file setup-where-pages.php`
 
@@ -964,6 +964,44 @@ Feature: Test search-replace --where option
     Then STDOUT should be:
       """
       505
+      """
+
+    # Page 1 is re-read from the captured key table so a change before capture is respected.
+    Given a reread-page-one.php file:
+      """
+      <?php
+      add_filter(
+        'query',
+        function ( $query ) {
+          static $done = false;
+          if ( ! $done && 0 === strpos( $query, 'CREATE TEMPORARY TABLE ' ) ) {
+            $done = true;
+            global $wpdb;
+            $wpdb->dbh->query( 'UPDATE wp_items SET eligible = 0 WHERE id = 1' );
+          }
+          return $query;
+        }
+      );
+      WP_CLI::run_command(
+        array( 'search-replace', 'bar', 'baz' ),
+        array(
+          'precise'    => true,
+          'all-tables' => true,
+          'where'      => 'wp_items:body:eligible = 1',
+          'format'     => 'count',
+        )
+      );
+      """
+    When I run `wp eval-file reread-page-one.php`
+    Then STDOUT should be:
+      """
+      504
+      """
+
+    When I run `wp db query "SELECT body FROM wp_items WHERE id = 1" --skip-column-names`
+    Then STDOUT should be:
+      """
+      bar
       """
 
   @require-mysql
@@ -999,22 +1037,83 @@ Feature: Test search-replace --where option
       """
     And the return code should be 1
 
+    When I try `wp search-replace foo bar --precise --all-tables --where='wp_items:body:(/*!50000SELECT*/ COUNT(*) FROM wp_items)=505'`
+    Then STDERR should contain:
+      """
+      Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --precise --all-tables --where='wp_items:body:id > 0 /*M!100000 AND (SELECT 1)=1 */'`
+    Then STDERR should contain:
+      """
+      Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --precise --all-tables --where='wp_items:body:1--(SELECT 1)=2'`
+    Then STDERR should contain:
+      """
+      Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.
+      """
+    And the return code should be 1
+
+    When I try `wp search-replace foo bar --precise --all-tables --where="wp_items:body:/* ' */ (SELECT COUNT(*) FROM wp_items)=505 /* ' */"`
+    Then STDERR should contain:
+      """
+      Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.
+      """
+    And the return code should be 1
+
     When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'foo'" --skip-column-names`
     Then STDOUT should be:
       """
       505
       """
 
-    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:body != 'it\'s SELECT'" --format=count`
+    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:body != 'it\'s SELECT' /* SELECT */" --format=count`
     Then STDOUT should be:
       """
       505
       """
 
-    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'bar'" --skip-column-names`
+    Given a run-line-comments.php file:
+      """
+      <?php
+      WP_CLI::run_command(
+        array( 'search-replace', 'bar', 'baz' ),
+        array(
+          'precise'    => true,
+          'all-tables' => true,
+          'where'      => "wp_items:body:id > 0 -- SELECT\nAND id > 0 # SELECT\nAND id < 1000",
+          'format'     => 'count',
+        )
+      );
+      """
+    When I run `wp eval-file run-line-comments.php`
     Then STDOUT should be:
       """
       505
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'baz'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    # Exactly one full 500-row page does not need a temporary table.
+    When I run `wp db query "DELETE FROM wp_items WHERE id > 500"`
+    And I run `wp search-replace baz qux --precise --all-tables --where="wp_items:body:(SELECT COUNT(*) FROM wp_items WHERE body='baz')=500" --format=count`
+    Then STDOUT should be:
+      """
+      500
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'qux'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      500
       """
 
   @require-sqlite
@@ -1043,13 +1142,82 @@ Feature: Test search-replace --where option
       """
     And the return code should be 1
 
+    When I try `wp search-replace foo bar --precise --all-tables --where='wp_items:body:(/*!50000SELECT*/ COUNT(*) FROM wp_items)=505'`
+    Then STDERR should contain:
+      """
+      Error: Preserving the --where row selection across pages for table 'wp_items' is not supported on SQLite.
+      """
+    And the return code should be 1
+
     When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'foo'" --skip-column-names`
     Then STDOUT should be:
       """
       505
       """
 
-    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:id > 0" --format=count`
+    When I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:id > 0 /* SELECT */" --format=count`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'bar'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    # Exactly one full 500-row page does not need a temporary table.
+    When I run `wp db query "DELETE FROM wp_items WHERE id > 500"`
+    And I run `wp search-replace bar baz --precise --all-tables --where="wp_items:body:(SELECT COUNT(*) FROM wp_items WHERE body='bar')=500" --format=count`
+    Then STDOUT should be:
+      """
+      500
+      """
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'baz'" --skip-column-names`
+    Then STDOUT should be:
+      """
+      500
+      """
+
+  @require-sqlite
+  Scenario: Single-column multi-page where on SQLite rejects tables with triggers
+    Given a WP install
+    And a setup-where-trigger.php file:
+      """
+      <?php
+      global $wpdb;
+      $wpdb->query( 'CREATE TABLE wp_items ( id INT NOT NULL PRIMARY KEY, body TEXT, eligible INT NOT NULL )' );
+      for ( $start = 1; $start <= 505; $start += 100 ) {
+        $values = array();
+        $end    = min( $start + 99, 505 );
+        for ( $i = $start; $i <= $end; $i++ ) {
+          $values[] = "({$i}, 'foo', 1)";
+        }
+        $wpdb->query( 'INSERT INTO wp_items (id, body, eligible) VALUES ' . implode( ',', $values ) );
+      }
+      $wpdb->get_driver()->get_sqlite_pdo()->exec(
+        'CREATE TRIGGER change_later_eligibility AFTER UPDATE OF body ON wp_items WHEN NEW.id = 1 BEGIN UPDATE wp_items SET eligible = 0 WHERE id = 501; END'
+      );
+      """
+    And I run `wp eval-file setup-where-trigger.php`
+
+    When I try `wp search-replace foo bar --precise --all-tables --where="wp_items:body:eligible = 1"`
+    Then STDERR should contain:
+      """
+      Error: Preserving the --where row selection across pages for table 'wp_items' is not supported on SQLite.
+      """
+    And the return code should be 1
+
+    When I run `wp db query "SELECT COUNT(*) FROM wp_items WHERE body = 'foo' AND eligible = 1" --skip-column-names`
+    Then STDOUT should be:
+      """
+      505
+      """
+
+    When I run `wp eval 'global $wpdb; $wpdb->get_driver()->get_sqlite_pdo()->exec( "DROP TRIGGER change_later_eligibility" );'`
+    And I run `wp search-replace foo bar --precise --all-tables --where="wp_items:body:eligible = 1" --format=count`
     Then STDOUT should be:
       """
       505

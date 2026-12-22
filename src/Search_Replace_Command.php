@@ -240,9 +240,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * The conditions select the rows once per table, before any column is replaced, so a
 	 * replacement in a column that a condition refers to does not change the rows of the other columns.
 	 * To replace several columns of a table (or a single column in PHP when a live run
-	 * spans multiple 500-row pages and uses a subquery or --callback), the primary keys of
-	 * the selected rows are held in a temporary table, which needs the CREATE TEMPORARY
-	 * TABLES privilege (and MySQL or MariaDB: on SQLite, replace one column per run).
+	 * spans multiple 500-row pages and uses a subquery, --callback, or, on SQLite, a table
+	 * with triggers), the primary keys of the selected rows are held in a temporary table,
+	 * which needs the CREATE TEMPORARY TABLES privilege (and MySQL or MariaDB: on SQLite,
+	 * replace one column per run).
 	 * The primary key columns of these tables are not replaced.
 	 * Cannot be combined with --export.
 	 *
@@ -948,7 +949,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @param string   $new                   The string to replace with.
 	 * @param string[] $additional_where      The additional WHERE clauses to apply.
 	 * @param string[] $enum_set_primary_keys The ENUM/SET primary keys of the table.
-	 * @param bool     $capture_where_keys    Whether to capture --where keys before updating if the first page is full.
+	 * @param bool     $capture_where_keys    Whether to capture --where keys before updating if results span multiple pages.
 	 * @param string[] $key_tables            Temporary key tables owned by the caller for cleanup, by reference.
 	 * @return int The number of replacements made.
 	 */
@@ -994,10 +995,13 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$pk_count           = count( $primary_keys );
 		$inline_select_cols = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
 
+		$is_last_page = false;
+
 		while ( true ) {
+			$fetch_limit      = $capture_where_keys ? $limit + 1 : $limit;
 			$wpdb->last_error = '';
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-			$rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$limit}", ARRAY_N );
+			$rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$fetch_limit}", ARRAY_N );
 			if ( ! $rows ) {
 				// An empty page also ends the loop when its query failed: don't report that as success.
 				if ( $wpdb->last_error ) {
@@ -1006,12 +1010,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 				break;
 			}
 
-			// On a live single-column --where run that fills the first page, capture
+			// On a live single-column --where run with more than one page, capture
 			// the matching primary keys before modifying any row so writes cannot
-			// change which rows later pages select (for example via a subquery).
+			// change which rows later pages select (for example via a subquery or trigger).
 			if ( $capture_where_keys ) {
 				$capture_where_keys = false;
-				if ( count( $rows ) === $limit ) {
+				if ( count( $rows ) > $limit ) {
 					list( $page_key_clauses, $page_key_tables ) = $this->create_where_key_tables( $table, $primary_keys, array( $col ), true );
 					if ( isset( $page_key_clauses[ $col ] ) ) {
 						$key_tables         = array_merge( $key_tables, $page_key_tables );
@@ -1019,7 +1023,13 @@ class Search_Replace_Command extends WP_CLI_Command {
 						if ( ! $this->regex ) {
 							$base_key_condition[] = self::get_match_condition( $col, $old );
 						}
+						// Re-read page 1 from the captured key table so every page uses the same selection.
+						$where_key = 'WHERE ' . implode( ' AND ', $base_key_condition );
+						continue;
 					}
+					array_pop( $rows );
+				} else {
+					$is_last_page = true;
 				}
 			}
 
@@ -1182,7 +1192,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				throw $e;
 			}
 
-			if ( count( $rows ) < $limit ) {
+			if ( $is_last_page || count( $rows ) < $limit ) {
 				break;
 			}
 
@@ -1708,14 +1718,37 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Checks whether the given table has any database triggers defined.
 	 *
-	 * Verifies that the current DB user has `TRIGGER` or `ALL PRIVILEGES` on `*.*` or the active
-	 * WordPress database before trusting an empty `SHOW TRIGGERS` result; otherwise falls back conservatively to true.
+	 * On SQLite, checks `sqlite_master` and `sqlite_temp_master`. On MySQL/MariaDB, verifies
+	 * that the current DB user has `TRIGGER` or `ALL PRIVILEGES` on `*.*` or the active
+	 * WordPress database before trusting an empty `SHOW TRIGGERS` result. Falls back
+	 * conservatively to true on error or when triggers cannot be inspected.
 	 *
 	 * @param string $table Table name.
 	 * @return bool
 	 */
 	private static function table_has_triggers( $table ) {
 		global $wpdb;
+
+		if ( 'sqlite' === Utils\get_db_type() ) {
+			$prev_suppress    = $wpdb->suppress_errors( true );
+			$wpdb->last_error = '';
+			$triggers         = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT name FROM sqlite_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(%s) UNION ALL SELECT name FROM sqlite_temp_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(%s) LIMIT 1",
+					$table,
+					$table
+				)
+			);
+			$error            = $wpdb->last_error;
+			$wpdb->last_error = '';
+			$wpdb->suppress_errors( $prev_suppress );
+
+			if ( '' !== $error || ! is_array( $triggers ) ) {
+				return true;
+			}
+
+			return ! empty( $triggers );
+		}
 
 		if ( ! isset( $wpdb->dbh ) || ! ( $wpdb->dbh instanceof \mysqli ) ) {
 			return true;
@@ -2322,8 +2355,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		// For single-column pagination, keep the documented workaround working on SQLite
 		// and without CREATE TEMPORARY TABLES when the --where clauses contain no subquery
-		// and no --callback is set. On MySQL/MariaDB with the privilege, keys are still
-		// captured unconditionally so triggers and stored functions stay safe too.
+		// and no --callback is set (and, on SQLite, the table has no triggers, since SQLite
+		// triggers can update other rows of the same table; MySQL/MariaDB forbids that with
+		// error 1442, and table_has_triggers() returns true for restricted accounts lacking
+		// the TRIGGER privilege). On MySQL/MariaDB with CREATE TEMPORARY TABLES, keys are
+		// still captured unconditionally so triggers and stored functions stay safe too.
 		$required = ! $for_pagination || false !== $this->callback;
 		if ( ! $required ) {
 			foreach ( $columns as $col ) {
@@ -2341,7 +2377,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		if ( 'sqlite' === Utils\get_db_type() ) {
-			if ( ! $required ) {
+			if ( ! $required && ! self::table_has_triggers( $table ) ) {
 				return array( array(), array() );
 			}
 			if ( $for_pagination ) {
@@ -2411,10 +2447,14 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
-	 * Checks whether a SQL condition contains a SELECT keyword outside quoted literals.
+	 * Checks whether a SQL condition contains a SELECT keyword outside quoted literals
+	 * and ordinary SQL comments.
+	 *
+	 * Executable MySQL and MariaDB conditional comments (starting with `/*!` or `/*M!`)
+	 * are still scanned.
 	 *
 	 * @param string $sql The SQL condition.
-	 * @return bool Whether an unquoted SELECT keyword is present.
+	 * @return bool Whether an unquoted, uncommented SELECT keyword is present.
 	 */
 	private static function has_unquoted_subquery( $sql ) {
 		$unquoted = '';
@@ -2434,6 +2474,38 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 			if ( "'" === $char || '"' === $char || '`' === $char ) {
 				$quote     = $char;
+				$unquoted .= ' ';
+				continue;
+			}
+			if ( '/' === $char && $i + 1 < $length && '*' === $sql[ $i + 1 ] ) {
+				// Keep scanning executable MySQL (/*!) and MariaDB (/*M!) comments,
+				// skipping leading version digits so e.g. /*!50000SELECT still matches.
+				$is_mysql_exec   = $i + 2 < $length && '!' === $sql[ $i + 2 ];
+				$is_mariadb_exec = $i + 3 < $length && 'M' === $sql[ $i + 2 ] && '!' === $sql[ $i + 3 ];
+				if ( $is_mysql_exec || $is_mariadb_exec ) {
+					$offset = $i + ( $is_mariadb_exec ? 4 : 3 );
+					if ( $offset < $length ) {
+						$offset += strspn( $sql, '0123456789', $offset );
+					}
+					$i         = $offset - 1;
+					$unquoted .= ' ';
+					continue;
+				}
+				$end       = strpos( $sql, '*/', $i + 2 );
+				$i         = false === $end ? $length : $end + 1;
+				$unquoted .= ' ';
+				continue;
+			}
+			if (
+				'#' === $char
+				|| (
+					'-' === $char
+					&& $i + 1 < $length
+					&& '-' === $sql[ $i + 1 ]
+					&& ( $i + 2 === $length || ord( $sql[ $i + 2 ] ) <= 0x20 )
+				)
+			) {
+				$i        += strcspn( $sql, "\r\n", $i );
 				$unquoted .= ' ';
 				continue;
 			}
