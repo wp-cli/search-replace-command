@@ -1173,11 +1173,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$selects  = array();
 		foreach ( $columns as $col ) {
 			$col_sql = self::esc_sql_ident( $col );
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-			$match = $wpdb->prepare( "$col_sql LIKE BINARY %s", '%' . self::esc_like( $old ) . '%' );
+			$match   = $col_sql . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
 			if ( $old_json !== $old ) {
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$match = "( $match OR " . $wpdb->prepare( "$col_sql LIKE BINARY %s", '%' . self::esc_like( $old_json ) . '%' ) . ' )';
+				$match = "( $match OR $col_sql" . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old_json ) . '%' ) . ' )';
 			}
 			$selects[] = "SUM( $match )";
 			$selects[] = "MAX( $col_sql REGEXP '^[aiOs]:[1-9]' )";
