@@ -68,7 +68,7 @@ class SearchReplacer {
 	private $max_recursion;
 
 	/**
-	 * @var array<string, mixed>
+	 * @var array{allowed_classes?: array<string>|bool}
 	 */
 	private $unserialize_options;
 
@@ -108,7 +108,7 @@ class SearchReplacer {
 		 * while blocking arbitrary user-defined class instantiation. Use this
 		 * hook to allow additional classes when needed.
 		 *
-		 * @param array<string, mixed> $options Options array for unserialize().
+		 * @param array{allowed_classes?: array<string>|bool} $options Options array for unserialize().
 		 */
 		$this->unserialize_options = \WP_CLI::do_hook( 'search_replace_unserialize_options', [ 'allowed_classes' => [ 'stdClass' ] ] );
 	}
@@ -118,18 +118,21 @@ class SearchReplacer {
 	 * unserialising any subordinate arrays and performing the replace on those too.
 	 * Ignores any serialized objects unless $recurse_objects is set to true.
 	 *
-	 * @param array|string $data            The data to operate on.
-	 * @param bool         $serialised      Does the value of $data need to be unserialized?
+	 * @param array<mixed>|string $data       The data to operate on.
+	 * @param bool                $serialised Does the value of $data need to be unserialized?
 	 *
-	 * @return array       The original array with all elements replaced as needed.
+	 * @return mixed The original data with all elements replaced as needed.
 	 */
 	public function run( $data, $serialised = false ) {
 		return $this->run_recursively( $data, $serialised );
 	}
 
 	/**
+	 * @param mixed        $data            The data to operate on.
+	 * @param bool         $serialised      Does the value of $data need to be unserialized?
 	 * @param int          $recursion_level Current recursion depth within the original data.
-	 * @param array        $visited_data    Data that has been seen in previous recursion iterations.
+	 * @param array<mixed> $visited_data    Data that has been seen in previous recursion iterations.
+	 * @return mixed The data with all elements replaced as needed.
 	 */
 	private function run_recursively( $data, $serialised, $recursion_level = 0, $visited_data = array() ) {
 
@@ -184,7 +187,7 @@ class SearchReplacer {
 				foreach ( $keys as $key ) {
 					$data[ $key ] = $this->run_recursively( $data[ $key ], false, $recursion_level + 1, $visited_data );
 				}
-			} elseif ( $this->recurse_objects && ( is_object( $data ) || $data instanceof \__PHP_Incomplete_Class ) ) {
+			} elseif ( $this->recurse_objects && is_object( $data ) ) {
 				if ( $data instanceof \__PHP_Incomplete_Class ) {
 					$array = new ArrayObject( $data );
 					\WP_CLI::warning(
@@ -196,6 +199,7 @@ class SearchReplacer {
 				} else {
 					try {
 						$is_array_access = $data instanceof \ArrayAccess;
+						// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 						foreach ( $data as $key => $value ) {
 							$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
 							if ( $is_array_access ) {
@@ -211,7 +215,7 @@ class SearchReplacer {
 						\WP_CLI::warning(
 							sprintf(
 								'Skipping an inconvertible serialized object of type "%s", replacements might not be complete. Reason: %s.',
-								is_object( $data ) ? get_class( $data ) : gettype( $data ),
+								get_class( $data ),
 								$exception->getMessage()
 							)
 						);
@@ -278,6 +282,8 @@ class SearchReplacer {
 
 	/**
 	 * Clears data stored for logging.
+	 *
+	 * @return void
 	 */
 	public function clear_log_data() {
 		$this->log_data = array();
