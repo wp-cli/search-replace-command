@@ -201,6 +201,49 @@ Feature: Search / replace with file export
       Error: Unable to open export file "foo/bar.sql" for writing:
       """
 
+  Scenario: Search / replace export with invalid export_insert_size
+    Given a WP install
+
+    When I try `wp search-replace example.com example.net --export=export.sql --export_insert_size=0`
+    Then STDERR should be:
+      """
+      Error: `--export_insert_size` expects a positive integer.
+      """
+    And the return code should be 1
+    And the export.sql file should not exist
+
+    When I try `wp search-replace example.com example.net --export=export.sql --export_insert_size=-5`
+    Then STDERR should be:
+      """
+      Error: `--export_insert_size` expects a positive integer.
+      """
+    And the return code should be 1
+    And the export.sql file should not exist
+
+    When I try `wp search-replace example.com example.net --export=export.sql --export_insert_size=abc`
+    Then STDERR should be:
+      """
+      Error: `--export_insert_size` expects a positive integer.
+      """
+    And the return code should be 1
+    And the export.sql file should not exist
+
+    When I try `wp search-replace example.com example.net --export=export.sql --export_insert_size=1.5`
+    Then STDERR should be:
+      """
+      Error: `--export_insert_size` expects a positive integer.
+      """
+    And the return code should be 1
+    And the export.sql file should not exist
+
+    When I try `wp search-replace example.com example.net --export=export.sql --export_insert_size=""`
+    Then STDERR should be:
+      """
+      Error: `--export_insert_size` expects a positive integer.
+      """
+    And the return code should be 1
+    And the export.sql file should not exist
+
   @require-mysql
   Scenario: Search / replace specific table
     Given a WP install

@@ -253,17 +253,25 @@ class SearchReplacer {
 
 					if ( $this->callback ) {
 						// Only call the callback for strings that match, like without --regex.
-						$result = preg_match( $search_regex, $data ) ? \call_user_func( $this->callback, $data, $this->to, $search_regex, $opts ) : $data;
+						$matched     = preg_match( $search_regex, $data );
+						$error       = preg_last_error();
+						$pcre_failed = false === $matched || PREG_NO_ERROR !== $error;
+						$result      = ( ! $pcre_failed && $matched ) ? \call_user_func( $this->callback, $data, $this->to, $search_regex, $opts ) : $data;
 					} else {
-						$result = preg_replace( $search_regex, $this->to, $data, $this->regex_limit );
+						$result      = preg_replace( $search_regex, $this->to, $data, $this->regex_limit );
+						$error       = preg_last_error();
+						$pcre_failed = null === $result || PREG_NO_ERROR !== $error;
 					}
-					if ( null === $result || PREG_NO_ERROR !== preg_last_error() ) {
+					if ( $pcre_failed ) {
+						$error_name = $this->preg_error_message( $error );
 						\WP_CLI::warning(
 							sprintf(
-								'The provided regular expression threw a PCRE error - %s',
-								$this->preg_error_message( $result )
+								'The provided regular expression threw a PCRE error - %s (%s)',
+								$error_name,
+								$this->preg_error_description( $error )
 							)
 						);
+						$result = $data;
 					}
 				} elseif ( $this->callback ) {
 					if ( strpos( $data, $this->from ) !== false ) {
@@ -300,8 +308,12 @@ class SearchReplacer {
 			if ( $serialised ) {
 				return serialize( $data );
 			}
-		} catch ( Exception $exception ) { // phpcs:ignore Generic.CodeAnalysis.EmptyStatement.DetectedCatch -- Intentionally empty.
-
+		} catch ( Exception $exception ) {
+			// $data is the unserialized form here, so returning it would drop the serialization
+			// the caller expects. Let the caller keep its original serialized value instead.
+			if ( $serialised && $recursion_level > 0 ) {
+				throw $exception;
+			}
 		}
 
 		return $data;
@@ -335,7 +347,7 @@ class SearchReplacer {
 	/**
 	 * Get the PCRE error constant name from an error value.
 	 *
-	 * @param  int|null $error Error code.
+	 * @param  integer $error Error code.
 	 * @return string         Error constant name.
 	 */
 	private function preg_error_message( $error ) {
@@ -346,11 +358,44 @@ class SearchReplacer {
 			$pcre_constants = array_key_exists( 'pcre', $definitions )
 				? $definitions['pcre']
 				: array();
-			$error_names    = array_flip( $pcre_constants );
+			$error_names    = array_flip(
+				array_filter(
+					$pcre_constants,
+					static function ( $value ) {
+						return is_int( $value ) || is_string( $value );
+					}
+				)
+			);
 		}
 
 		return isset( $error_names[ $error ] )
 			? $error_names[ $error ]
 			: '<unknown error>';
+	}
+
+	/**
+	 * Get the human-readable message for a PCRE error code.
+	 *
+	 * Mirrors preg_last_error_msg(), which only exists on PHP 8.0+.
+	 *
+	 * @param  integer $error Error code.
+	 * @return string         Error message.
+	 */
+	private function preg_error_description( $error ) {
+		$messages = array(
+			PREG_NO_ERROR              => 'No error',
+			PREG_INTERNAL_ERROR        => 'Internal error',
+			PREG_BACKTRACK_LIMIT_ERROR => 'Backtrack limit exhausted',
+			PREG_RECURSION_LIMIT_ERROR => 'Recursion limit exhausted',
+			PREG_BAD_UTF8_ERROR        => 'Malformed UTF-8 characters, possibly incorrectly encoded',
+			PREG_BAD_UTF8_OFFSET_ERROR => 'The offset did not correspond to the beginning of a valid UTF-8 code point',
+			PREG_JIT_STACKLIMIT_ERROR  => 'JIT stack limit exhausted',
+		);
+
+		$fallback = isset( $messages[ $error ] ) ? $messages[ $error ] : 'Unknown error';
+
+		return function_exists( 'preg_last_error_msg' )
+			? preg_last_error_msg() // phpcs:ignore PHPCompatibility.FunctionUse.NewFunctions.preg_last_error_msgFound -- Guarded with function_exists() for PHP < 8.0.
+			: $fallback;
 	}
 }
