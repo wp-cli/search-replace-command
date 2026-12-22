@@ -2117,3 +2117,61 @@ Feature: Do global search/replace
       """
       Success: Made 501 replacements.
       """
+
+  @require-mysql
+  Scenario: Column stats handle column names containing percent signs
+    Given a WP install
+    And a percent_col.sql file:
+      """
+      CREATE TABLE `wp_percent_col` (
+        `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `rate_%s` TEXT,
+        `discount%` TEXT,
+        `double_%%` TEXT,
+        `label` TEXT,
+        PRIMARY KEY (`id`)
+      );
+      INSERT INTO `wp_percent_col` (`rate_%s`, `discount%`, `double_%%`, `label`) VALUES
+        ('https://old.example/1', 'https://old.example/1', 'https://old.example/1', 'plain-old'),
+        ('https:\\/\\/old.example\\/2', 'untouched', 'untouched', 'untouched');
+      """
+
+    When I run `wp db query "SOURCE percent_col.sql;"`
+    Then STDERR should be empty
+
+    # Dry run (without --regex or --verbose) reads counts directly from get_column_stats(),
+    # exercising both the plain and JSON-encoded LIKE BINARY branches on `%` column names.
+    # (cli\Table::display() unescapes `%%` to `%`, so `double_%%` is checked via the total count.)
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_percent_col --all-tables-with-prefix --dry-run`
+    Then STDOUT should be a table containing rows:
+      | Table          | Column    | Replacements | Type |
+      | wp_percent_col | rate_%s   | 2            | SQL  |
+      | wp_percent_col | discount% | 1            | SQL  |
+      | wp_percent_col | label     | 0            | SQL  |
+    And STDOUT should contain:
+      """
+      Success: 4 replacements to be made.
+      """
+    And STDERR should be empty
+
+    # Precise dry run also scans via get_column_stats() before iterating matching columns in PHP.
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_percent_col --all-tables-with-prefix --precise --dry-run --format=count`
+    Then STDOUT should be:
+      """
+      4
+      """
+    And STDERR should be empty
+
+    # Updating a sibling column skips the zero-match `%` columns using get_column_stats().
+    When I run `wp search-replace 'plain-old' 'plain-new' wp_percent_col --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+    And STDERR should be empty
+
+    When I run `wp db query "SELECT id, label FROM wp_percent_col ORDER BY id ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id | label     |
+      | 1  | plain-new |
+      | 2  | untouched |
