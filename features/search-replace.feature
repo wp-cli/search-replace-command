@@ -1263,7 +1263,9 @@ Feature: Do global search/replace
       """
     And STDERR should be empty
 
-    When I run `wp post get {POST_ID} --field=title`
+    # Flush any persistent object cache since search-replace updates the database directly.
+    When I run `wp eval 'wp_cache_flush();'`
+    And I run `wp post get {POST_ID} --field=title`
     Then STDOUT should be:
       """
       no-flag-replaced
