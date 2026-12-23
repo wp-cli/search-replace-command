@@ -73,7 +73,7 @@ class SearchReplacer {
 	private $max_recursion;
 
 	/**
-	 * @var callable|string|bool Callback function or method to be invoked during search/replace operations.
+	 * @var callable|string|false Callback function or method to be invoked during search/replace operations.
 	 * If set to a callable or a string (function name), this will be called for each replacement.
 	 * If false, no callback is used.
 	 */
@@ -88,7 +88,7 @@ class SearchReplacer {
 	private $callback_throwable = null;
 
 	/**
-	 * @var array<string, mixed>
+	 * @var array{allowed_classes?: array<string>|bool}
 	 */
 	private $unserialize_options;
 
@@ -133,7 +133,7 @@ class SearchReplacer {
 		 * while blocking arbitrary user-defined class instantiation. Use this
 		 * hook to allow additional classes when needed.
 		 *
-		 * @param array<string, mixed> $options Options array for unserialize().
+		 * @param array{allowed_classes?: array<string>|bool} $options Options array for unserialize().
 		 */
 		$this->unserialize_options = \WP_CLI::do_hook( 'search_replace_unserialize_options', [ 'allowed_classes' => [ 'stdClass' ] ] );
 	}
@@ -143,12 +143,12 @@ class SearchReplacer {
 	 * unserialising any subordinate arrays and performing the replace on those too.
 	 * Ignores any serialized objects unless $recurse_objects is set to true.
 	 *
-	 * @param array|string $data            The data to operate on.
-	 * @param bool         $serialised      Does the value of $data need to be unserialized?
-	 * @param array        $opts            Additional options passed through to the callback,
-	 *                                      like ['table' => $table, 'col' => $col, 'key' => $primary_key_values].
+	 * @param array<mixed>|string  $data       The data to operate on.
+	 * @param bool                 $serialised Does the value of $data need to be unserialized?
+	 * @param array<string, mixed> $opts       Additional options passed through to the callback,
+	 *                                         like ['table' => $table, 'col' => $col, 'key' => $primary_key_values].
 	 *
-	 * @return array|string The original array with all elements replaced as needed.
+	 * @return mixed The original data with all elements replaced as needed.
 	 */
 	public function run( $data, $serialised = false, $opts = [] ) {
 		$this->callback_throwable = null;
@@ -160,14 +160,12 @@ class SearchReplacer {
 	}
 
 	/**
-	 * The main workhorse of the run method.
-	 *
-	 * @param mixed    $data            The data to operate on.
-	 * @param bool     $serialised      Does the value of $data need to be unserialized?
-	 * @param int      $recursion_level Current recursion depth within the original data.
-	 * @param array    $visited_data    Data that has been seen in previous recursion iterations.
-	 * @param array    $opts            Options for the callback.
-	 * @return mixed The original data with all elements replaced as needed.
+	 * @param mixed                $data            The data to operate on.
+	 * @param bool                 $serialised      Does the value of $data need to be unserialized?
+	 * @param int                  $recursion_level Current recursion depth within the original data.
+	 * @param array<mixed>         $visited_data    Data that has been seen in previous recursion iterations.
+	 * @param array<string, mixed> $opts            Options for the callback.
+	 * @return mixed The data with all elements replaced as needed.
 	 */
 	private function run_recursively( $data, $serialised, $recursion_level = 0, $visited_data = array(), $opts = [] ) {
 
@@ -222,7 +220,7 @@ class SearchReplacer {
 				foreach ( $keys as $key ) {
 					$data[ $key ] = $this->run_recursively( $data[ $key ], false, $recursion_level + 1, $visited_data, $opts );
 				}
-			} elseif ( $this->recurse_objects && ( is_object( $data ) || $data instanceof \__PHP_Incomplete_Class ) ) {
+			} elseif ( $this->recurse_objects && is_object( $data ) ) {
 				if ( $data instanceof \__PHP_Incomplete_Class ) {
 					$array = new ArrayObject( $data );
 					\WP_CLI::warning(
@@ -234,6 +232,7 @@ class SearchReplacer {
 				} else {
 					try {
 						$is_array_access = $data instanceof \ArrayAccess;
+						// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 						foreach ( $data as $key => $value ) {
 							$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data, $opts );
 							if ( $is_array_access ) {
@@ -252,7 +251,7 @@ class SearchReplacer {
 						\WP_CLI::warning(
 							sprintf(
 								'Skipping an inconvertible serialized object of type "%s", replacements might not be complete. Reason: %s.',
-								is_object( $data ) ? get_class( $data ) : gettype( $data ),
+								get_class( $data ),
 								$exception->getMessage()
 							)
 						);
@@ -340,16 +339,18 @@ class SearchReplacer {
 	 * Records any throwable thrown by the callback so that run_recursively()
 	 * lets it propagate instead of treating it as a serialization error.
 	 *
-	 * @param string      $data         The matching string.
-	 * @param string|null $search_regex The regex pattern, or null without --regex.
-	 * @param array       $opts         Context options passed to the callback.
+	 * @param string               $data         The matching string.
+	 * @param string|null          $search_regex The regex pattern, or null without --regex.
+	 * @param array<string, mixed> $opts         Context options passed to the callback.
 	 * @return string The replacement string returned by the callback.
 	 *
 	 * @throws \Throwable When the callback throws.
 	 */
 	private function invoke_callback( $data, $search_regex, $opts ) {
+		/** @var callable $callback */
+		$callback = $this->callback;
 		try {
-			$result = \call_user_func( $this->callback, $data, $this->to, $search_regex, $opts );
+			$result = \call_user_func( $callback, $data, $this->to, $search_regex, $opts );
 		} catch ( \Throwable $throwable ) {
 			$this->callback_throwable = $throwable;
 			throw $throwable;
@@ -386,6 +387,8 @@ class SearchReplacer {
 
 	/**
 	 * Clears data stored for logging.
+	 *
+	 * @return void
 	 */
 	public function clear_log_data() {
 		$this->log_data     = array();

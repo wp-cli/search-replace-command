@@ -324,6 +324,67 @@ Feature: Search / replace with file export
     And STDERR should be empty
 
   @require-mysql
+  Scenario: Search / replace export handles table and column names containing percent signs
+    Given a WP install
+    And a percent_export.sql file:
+      """
+      CREATE TABLE `wp_table_%s` (
+        `id_%s` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `rate_%s` TEXT,
+        `discount%` TEXT,
+        `double_%%` TEXT,
+        PRIMARY KEY (`id_%s`)
+      );
+      INSERT INTO `wp_table_%s` (`rate_%s`, `discount%`, `double_%%`) VALUES
+        ('old-val 50%', 'old-val', 'old-val'),
+        ('untouched', NULL, 'old-val');
+      CREATE TABLE `wp_null_%s` (
+        `a_%s` TEXT,
+        `b_%%` TEXT
+      );
+      INSERT INTO `wp_null_%s` (`a_%s`, `b_%%`) VALUES (NULL, NULL);
+      """
+
+    When I run `wp db query "SOURCE percent_export.sql;"`
+    Then STDERR should be empty
+
+    # Use --export_insert_size=1 so the INSERT header is reused across multiple batches.
+    When I run `wp search-replace 'old-val' 'new-val' 'wp_table_%s' --export=exported.sql --export_insert_size=1 --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 4 replacements and exported to exported.sql.
+      """
+    And the exported.sql file should contain:
+      """
+      INSERT INTO `wp_table_%s` (`id_%s`, `rate_%s`, `discount%`, `double_%%`) VALUES
+      """
+    And the exported.sql file should contain:
+      """
+      ('1', 'new-val 50%', 'new-val', 'new-val');
+      """
+    And the exported.sql file should contain:
+      """
+      ('2', 'untouched', NULL, 'new-val');
+      """
+    And STDERR should be empty
+
+    When I run `wp db import exported.sql`
+    Then STDOUT should not be empty
+    And STDERR should be empty
+
+    # An all-NULL row batch has no placeholders and must not call wpdb::prepare().
+    When I run `wp search-replace 'old-val' 'new-val' 'wp_null_%s' --export --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      INSERT INTO `wp_null_%s` (`a_%s`, `b_%%`) VALUES
+      """
+    And STDOUT should contain:
+      """
+      (NULL, NULL);
+      """
+    And STDERR should be empty
+
+  @require-mysql
   Scenario: Suppress report or only report changes on export to file
     Given a WP install
 
