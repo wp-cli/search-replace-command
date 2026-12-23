@@ -707,6 +707,94 @@ Feature: Do global search/replace
       """
     And STDERR should be empty
 
+  @require-mysql
+  Scenario: SQL search / replace and logging handle table and column names containing percent signs
+    Given a WP install
+    And a percent_ident.sql file:
+      """
+      CREATE TABLE `wp_table_%s` (
+        `id_%s` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `rate_%s` TEXT,
+        `discount%` TEXT,
+        `double_%%` TEXT,
+        PRIMARY KEY (`id_%s`)
+      );
+      INSERT INTO `wp_table_%s` (`rate_%s`, `discount%`, `double_%%`) VALUES
+        ('https://old.example/1', 'https://old.example/1', 'https://old.example/1'),
+        ('https:\\/\\/old.example\\/2', 'plain-old 50%', 'untouched');
+      """
+
+    When I run `wp db query "SOURCE percent_ident.sql;"`
+    Then STDERR should be empty
+
+    # Pass --verbose so sql_handle_col() runs its own COUNT queries directly instead of reusing get_column_stats().
+    When I run `wp search-replace 'https://old.example' 'https://new.example' 'wp_table_%s' --all-tables-with-prefix --verbose --dry-run --log=percent.log --format=count`
+    Then STDOUT should be:
+      """
+      4
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.rate_%s:1
+      < https://old.example/1
+      > https://new.example/1
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.rate_%s:2
+      < https:\/\/old.example\/2
+      > https:\/\/new.example\/2
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.discount%:1
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.double_%%:1
+      """
+    And STDERR should be empty
+
+    # Plain (non-JSON-differing) dry run without --log exercises the single-LIKE COUNT query.
+    When I run `wp search-replace 'plain-old' 'plain-new' 'wp_table_%s' --all-tables-with-prefix --verbose --dry-run --format=count`
+    Then STDOUT should be:
+      """
+      1
+      """
+    And STDERR should be empty
+
+    # Nested REPLACE (plain + JSON-encoded) and single REPLACE (with literal `%` in values).
+    When I run `wp search-replace 'https://old.example' 'https://new.example' 'wp_table_%s' --all-tables-with-prefix --verbose --format=count`
+    Then STDOUT should be:
+      """
+      4
+      """
+    And STDERR should be empty
+
+    When I run `wp search-replace 'plain-old 50%' 'plain-new 75%' 'wp_table_%s' --all-tables-with-prefix --verbose --format=count`
+    Then STDOUT should be:
+      """
+      1
+      """
+    And STDERR should be empty
+
+    Given a check-percent.php file:
+      """
+      <?php
+      global $wpdb;
+      $rows = $wpdb->get_results( 'SELECT `id_%s`, `rate_%s`, `discount%`, `double_%%` FROM `wp_table_%s` ORDER BY `id_%s` ASC', ARRAY_N );
+      foreach ( (array) $rows as $row ) {
+          echo implode( '|', $row ) . "\n";
+      }
+      """
+    When I run `wp eval-file check-percent.php`
+    Then STDOUT should be:
+      """
+      1|https://new.example/1|https://new.example/1|https://new.example/1
+      2|https:\/\/new.example\/2|plain-new 75%|untouched
+      """
+    And STDERR should be empty
+
   @require-mysql @suppress_report__only_changes
   Scenario: Suppress report or only report changes
     Given a WP install
