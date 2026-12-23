@@ -290,7 +290,7 @@ Feature: Search / replace with file export
       INSERT INTO `TABLE` (`VALUES`, `single'double"quote`) VALUES ('v"vvvv_v2', 'v"vvvv_v2' );
       """
 
-    When I run `wp db query "SOURCE esc_sql_ident.sql;"`
+    When I run `wp db import esc_sql_ident.sql`
     Then STDERR should be empty
 
     When I run `wp search-replace 'v"vvvv_v' 'w"wwww_w' TABLE --export --all-tables`
@@ -345,7 +345,7 @@ Feature: Search / replace with file export
       INSERT INTO `wp_null_%s` (`a_%s`, `b_%%`) VALUES (NULL, NULL);
       """
 
-    When I run `wp db query "SOURCE percent_export.sql;"`
+    When I run `wp db import percent_export.sql`
     Then STDERR should be empty
 
     # Use --export_insert_size=1 so the INSERT header is reused across multiple batches.
