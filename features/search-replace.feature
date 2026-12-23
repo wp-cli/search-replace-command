@@ -689,7 +689,7 @@ Feature: Do global search/replace
       INSERT INTO `TABLE` (`VALUES`, `back``tick`, `single'double"quote`) VALUES ('v"vvvv_v2', 'v"vvvv_v2', 'v"vvvv_v2' );
       """
 
-    When I run `wp db query "SOURCE esc_sql_ident.sql;"`
+    When I run `wp db import esc_sql_ident.sql`
     Then STDERR should be empty
 
     When I run `wp search-replace 'v"vvvv_v' 'w"wwww_w' TABLE --format=count --all-tables`
@@ -724,7 +724,7 @@ Feature: Do global search/replace
         ('https:\\/\\/old.example\\/2', 'plain-old 50%', 'untouched');
       """
 
-    When I run `wp db query "SOURCE percent_ident.sql;"`
+    When I run `wp db import percent_ident.sql`
     Then STDERR should be empty
 
     # Pass --verbose so sql_handle_col() runs its own COUNT queries directly instead of reusing get_column_stats().
@@ -1387,7 +1387,7 @@ Feature: Do global search/replace
       CREATE TABLE `wp_123_test3` (`bigint_signed_key` BIGINT SIGNED NOT NULL, `value` VARCHAR(255), PRIMARY KEY (`bigint_signed_key`) );
       INSERT INTO `wp_123_test3` VALUES ('-9223372036854775808','wp_123_test3_value_X');
       """
-    And I run `wp db query "SOURCE test_db.sql;"`
+    And I run `wp db import test_db.sql`
 
     When I run `wp search-replace --dry-run --regex 'mytestdomain.com\/' 'mytestdomain2.com/' --all-tables-with-prefix --skip-columns=guid,domain`
     Then STDOUT should contain:
@@ -1634,27 +1634,27 @@ Feature: Do global search/replace
       echo "(0,0,'abc'),(1,1,'abc'),(2,2,'abc'),(3,3,'abc'),(4,4,'abc'),(5,0,'abc'),(6,1,'abc'),(7,2,'abc'),(8,3,'abc'),(9,4,'abc');" >> test_db.sql
       """
     And I run `bash create_sql_file.sh`
-    And I run `wp db query "SOURCE test_db.sql;"`
+    And I run `wp db import test_db.sql`
 
-    When I run `wp search-replace --dry-run 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --precise`
+    When I run `wp search-replace --dry-run 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --precise`
     Then STDOUT should contain:
       """
       Success: 4050 replacements to be made.
       """
 
-    When I run `wp search-replace 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --precise`
+    When I run `wp search-replace 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --precise`
     Then STDOUT should contain:
       """
       Success: Made 4050 replacements.
       """
 
-    When I run `wp search-replace --dry-run 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --precise`
+    When I run `wp search-replace --dry-run 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --precise`
     Then STDOUT should contain:
       """
       Success: 0 replacements to be made.
       """
 
-    When I run `wp search-replace 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --precise`
+    When I run `wp search-replace 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --precise`
     Then STDOUT should contain:
       """
       Success: Made 0 replacements.
@@ -1819,27 +1819,27 @@ Feature: Do global search/replace
       echo "(0,0,'abc'),(1,1,'abc'),(2,2,'abc'),(3,3,'abc'),(4,4,'abc'),(5,0,'abc'),(6,1,'abc'),(7,2,'abc'),(8,3,'abc'),(9,4,'abc');" >> test_db.sql
       """
     And I run `bash create_sql_file.sh`
-    And I run `wp db query "SOURCE test_db.sql;"`
+    And I run `wp db import test_db.sql`
 
-    When I run `wp search-replace --dry-run 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --regex`
+    When I run `wp search-replace --dry-run 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --regex`
     Then STDOUT should contain:
       """
       Success: 4050 replacements to be made.
       """
 
-    When I run `wp search-replace 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --regex`
+    When I run `wp search-replace 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --regex`
     Then STDOUT should contain:
       """
       Success: Made 4050 replacements.
       """
 
-    When I run `wp search-replace --dry-run 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --regex`
+    When I run `wp search-replace --dry-run 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --regex`
     Then STDOUT should contain:
       """
       Success: 0 replacements to be made.
       """
 
-    When I run `wp search-replace 'abc' 'def' --all-tables-with-prefix --skip-columns=guid,domain --regex`
+    When I run `wp search-replace 'abc' 'def' wp_123_test wp_123_test_multikey --all-tables-with-prefix --regex`
     Then STDOUT should contain:
       """
       Success: Made 0 replacements.
@@ -2278,7 +2278,7 @@ Feature: Do global search/replace
         ('https:\\/\\/old.example\\/2', 'untouched', 'untouched', 'untouched');
       """
 
-    When I run `wp db query "SOURCE percent_col.sql;"`
+    When I run `wp db import percent_col.sql`
     Then STDERR should be empty
 
     # Dry run (without --regex or --verbose) reads counts directly from get_column_stats(),
