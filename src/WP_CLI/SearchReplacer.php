@@ -92,7 +92,7 @@ class SearchReplacer {
 	 * replace_array_keys(), used to break reference cycles without comparing
 	 * distinct cyclic arrays with `===`.
 	 *
-	 * @var array<int, array>
+	 * @var array<int, array<mixed>>
 	 */
 	private $active_array_refs = array();
 
@@ -109,7 +109,7 @@ class SearchReplacer {
 	private $max_recursion;
 
 	/**
-	 * @var array<string, mixed>
+	 * @var array{allowed_classes?: array<string>|bool}
 	 */
 	private $unserialize_options;
 
@@ -151,7 +151,7 @@ class SearchReplacer {
 		 * while blocking arbitrary user-defined class instantiation. Use this
 		 * hook to allow additional classes when needed.
 		 *
-		 * @param array<string, mixed> $options Options array for unserialize().
+		 * @param array{allowed_classes?: array<string>|bool} $options Options array for unserialize().
 		 */
 		$this->unserialize_options = \WP_CLI::do_hook( 'search_replace_unserialize_options', [ 'allowed_classes' => [ 'stdClass' ] ] );
 	}
@@ -169,10 +169,10 @@ class SearchReplacer {
 	 * those objects or referenced values may still have been partly modified
 	 * in place.
 	 *
-	 * @param array|string $data            The data to operate on.
-	 * @param bool         $serialised      Does the value of $data need to be unserialized?
+	 * @param array<mixed>|string $data       The data to operate on.
+	 * @param bool                $serialised Does the value of $data need to be unserialized?
 	 *
-	 * @return array       The original array with all elements replaced as needed.
+	 * @return mixed The original data with all elements replaced as needed.
 	 */
 	public function run( $data, $serialised = false ) {
 		if ( ! $this->recurse_keys ) {
@@ -184,9 +184,11 @@ class SearchReplacer {
 		try {
 			return $this->run_recursively( $data, $serialised );
 		} catch ( Exception $exception ) {
+			// @phpstan-ignore booleanNot.alwaysTrue (fail_key_replacement() sets $this->key_failure before throwing.)
 			if ( ! $this->key_failure ) {
 				throw $exception;
 			}
+			// @phpstan-ignore deadCode.unreachable (Reachable when fail_key_replacement() sets $this->key_failure.)
 			$this->key_failure = false;
 			array_splice( $this->log_data, $log_position );
 			return $data;
@@ -194,8 +196,11 @@ class SearchReplacer {
 	}
 
 	/**
+	 * @param mixed        $data            The data to operate on.
+	 * @param bool         $serialised      Does the value of $data need to be unserialized?
 	 * @param int          $recursion_level Current recursion depth within the original data.
-	 * @param array        $visited_data    Data that has been seen in previous recursion iterations.
+	 * @param array<mixed> $visited_data    Data that has been seen in previous recursion iterations.
+	 * @return mixed The data with all elements replaced as needed.
 	 */
 	private function run_recursively( $data, $serialised, $recursion_level = 0, $visited_data = array() ) {
 
@@ -257,7 +262,7 @@ class SearchReplacer {
 						$data[ $key ] = $this->run_recursively( $data[ $key ], false, $recursion_level + 1, $visited_data );
 					}
 				}
-			} elseif ( $this->recurse_objects && ( is_object( $data ) || $data instanceof \__PHP_Incomplete_Class ) ) {
+			} elseif ( $this->recurse_objects && is_object( $data ) ) {
 				if ( $data instanceof \__PHP_Incomplete_Class ) {
 					$array = new ArrayObject( $data );
 					\WP_CLI::warning(
@@ -272,6 +277,7 @@ class SearchReplacer {
 						if ( $this->recurse_keys ) {
 							$data = $this->replace_object_property_names( $data, $is_array_access, $recursion_level, $visited_data );
 						} else {
+							// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 							foreach ( $data as $key => $value ) {
 								$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
 								if ( $is_array_access ) {
@@ -288,7 +294,7 @@ class SearchReplacer {
 						\WP_CLI::warning(
 							sprintf(
 								'Skipping an inconvertible serialized object of type "%s", replacements might not be complete. Reason: %s.',
-								is_object( $data ) ? get_class( $data ) : gettype( $data ),
+								get_class( $data ),
 								$exception->getMessage()
 							)
 						);
@@ -579,7 +585,10 @@ class SearchReplacer {
 			$pending  = array();
 			$appended = count( $this->log_data ) - $mark;
 			for ( $i = 0; $i < $appended; $i++ ) {
-				$pending[] = array_pop( $this->log_data );
+				$entry = array_pop( $this->log_data );
+				if ( null !== $entry ) {
+					$pending[] = $entry;
+				}
 			}
 			$key_logs[ $key ] = array_reverse( $pending );
 		}
@@ -619,10 +628,10 @@ class SearchReplacer {
 	 * map onto the same key, the keys are left unchanged (values are still
 	 * replaced) and a warning is emitted instead of silently discarding a value.
 	 *
-	 * @param array $data            The array to process.
-	 * @param int   $recursion_level Current recursion depth.
-	 * @param array $visited_data    Previously seen arrays and objects.
-	 * @return array The processed array.
+	 * @param array<mixed> $data            The array to process.
+	 * @param int          $recursion_level Current recursion depth.
+	 * @param array<mixed> $visited_data    Previously seen arrays and objects.
+	 * @return array<mixed> The processed array.
 	 */
 	private function replace_array_keys( $data, $recursion_level, $visited_data ) {
 		list( $renames, $key_logs ) = $this->plan_key_renames( array_keys( $data ), $recursion_level );
@@ -660,7 +669,7 @@ class SearchReplacer {
 	 * typed `array` properties, and comparing only the marker object avoids PHP's
 	 * recursive array comparison error on mutually cyclic arrays.
 	 *
-	 * @param array $value The array element to test, by reference.
+	 * @param array<mixed> $value The array element to test, by reference.
 	 * @return bool Whether $value aliases an active ancestor array.
 	 */
 	private function is_active_array_ref( &$value ) {
@@ -706,16 +715,17 @@ class SearchReplacer {
 	 * dictionary, excluding subclasses); for any other ArrayAccess
 	 * implementation the original offsets are kept.
 	 *
-	 * @param object $data            The object to process.
-	 * @param bool   $is_array_access Whether the object implements ArrayAccess.
-	 * @param int    $recursion_level Current recursion depth.
-	 * @param array  $visited_data    Previously seen arrays and objects.
+	 * @param object       $data            The object to process.
+	 * @param bool         $is_array_access Whether the object implements ArrayAccess.
+	 * @param int          $recursion_level Current recursion depth.
+	 * @param array<mixed> $visited_data    Previously seen arrays and objects.
 	 * @return object The processed object.
 	 */
 	private function replace_object_property_names( $data, $is_array_access, $recursion_level, $visited_data ) {
 		$keys            = array();
 		$iterated_values = array();
 		try {
+			// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 			foreach ( $data as $key => $value ) {
 				$keys[] = $key;
 				if ( $is_array_access ) {
@@ -907,8 +917,8 @@ class SearchReplacer {
 	 * keys (so `8` and `'08'` stay distinct, while `'8'` and `8` collide), and
 	 * optionally case-insensitively for containers that normalize offsets.
 	 *
-	 * @param array $renames          Map of original key to destination key.
-	 * @param bool  $case_insensitive Whether destination keys are compared case-insensitively.
+	 * @param array<int|string, int|string> $renames          Map of original key to destination key.
+	 * @param bool                          $case_insensitive Whether destination keys are compared case-insensitively.
 	 * @return bool Whether at least two destination keys collide.
 	 */
 	private function has_destination_collision( $renames, $case_insensitive ) {
@@ -928,13 +938,14 @@ class SearchReplacer {
 	/**
 	 * Remove one property or offset from an object or ArrayAccess instance.
 	 *
-	 * @param object $data            The object to modify, by reference.
-	 * @param bool   $is_array_access Whether the object implements ArrayAccess.
-	 * @param string $key             The property name or offset.
+	 * @param object     $data            The object to modify, by reference.
+	 * @param bool       $is_array_access Whether the object implements ArrayAccess.
+	 * @param int|string $key             The property name or offset.
 	 * @return void
 	 */
 	private function remove_property( &$data, $is_array_access, $key ) {
 		if ( $is_array_access ) {
+			/** @var \ArrayAccess<int|string, mixed> $data */
 			unset( $data[ $key ] );
 		} else {
 			unset( $data->$key );
@@ -944,14 +955,15 @@ class SearchReplacer {
 	/**
 	 * Write one property or offset on an object or ArrayAccess instance.
 	 *
-	 * @param object $data            The object to modify, by reference.
-	 * @param bool   $is_array_access Whether the object implements ArrayAccess.
-	 * @param string $key             The property name or offset.
-	 * @param mixed  $value           The value to write.
+	 * @param object     $data            The object to modify, by reference.
+	 * @param bool       $is_array_access Whether the object implements ArrayAccess.
+	 * @param int|string $key             The property name or offset.
+	 * @param mixed      $value           The value to write.
 	 * @return void
 	 */
 	private function write_property( &$data, $is_array_access, $key, $value ) {
 		if ( $is_array_access ) {
+			/** @var \ArrayAccess<int|string, mixed> $data */
 			$data[ $key ] = $value;
 		} else {
 			$data->$key = $value;
@@ -968,6 +980,8 @@ class SearchReplacer {
 
 	/**
 	 * Clears data stored for logging.
+	 *
+	 * @return void
 	 */
 	public function clear_log_data() {
 		$this->log_data = array();

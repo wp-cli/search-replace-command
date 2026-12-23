@@ -23,7 +23,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * Tracks table/column combinations that have encountered update errors,
 	 * so we can avoid repeated failing updates and noisy per-row warnings.
 	 *
-	 * @var array
+	 * @var array<string, array<string, bool>>
 	 */
 	private $update_error_columns = array();
 
@@ -98,7 +98,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private $report_changed_only;
 
 	/**
-	 * @var false|resource
+	 * @var resource|false|null
 	 */
 	private $log_handle = null;
 
@@ -118,7 +118,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private $log_prefixes = array( '< ', '> ' );
 
 	/**
-	 * @var array<string, array<mixed>>
+	 * @var array<string, array{0: string, 1: string}>
 	 */
 	private $log_colors;
 
@@ -305,7 +305,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 *     fi
 	 *
 	 * @param array<string> $args Positional arguments.
-	 * @param array{'old'?: string, 'new'?: string, 'dry-run'?: bool, 'network'?: bool, 'all-tables-with-prefix'?: bool, 'all-tables'?: bool, 'export'?: string, 'export_insert_size'?: string, 'skip-tables'?: string, 'skip-columns'?: string, 'include-columns'?: string, 'precise'?: bool, 'recurse-objects'?: bool, 'recurse-keys'?: bool, 'verbose'?: bool, 'regex'?: bool, 'regex-flags'?: string, 'regex-delimiter'?: string, 'regex-limit'?: string, 'format': string, 'report'?: bool, 'report-changed-only'?: bool, 'log'?: string, 'before_context'?: string, 'after_context'?: string} $assoc_args Associative arguments.
+	 * @param array{'old'?: string, 'new'?: string, 'dry-run'?: bool, 'network'?: bool, 'all-tables-with-prefix'?: bool, 'all-tables'?: bool, 'export'?: bool|string, 'export_insert_size'?: string, 'skip-tables'?: string, 'skip-columns'?: string, 'include-columns'?: string, 'precise'?: bool, 'recurse-objects'?: bool, 'recurse-keys'?: bool, 'verbose'?: bool, 'regex'?: bool, 'regex-flags'?: string, 'regex-delimiter'?: string, 'regex-limit'?: string, 'format': string, 'report'?: bool, 'report-changed-only'?: bool, 'log'?: bool|string, 'before_context'?: string, 'after_context'?: string} $assoc_args Associative arguments.
+	 * @return void
 	 */
 	public function __invoke( $args, $assoc_args ) {
 		global $wpdb;
@@ -327,23 +328,17 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$new = null !== $new_flag ? $new_flag : array_shift( $args );
 
 		// Validate that both old and new values are provided and not empty.
-		if ( null === $old || null === $new || '' === $old ) {
-			$missing = array();
-			if ( null === $old || '' === $old ) {
-				$missing[] = '<old>';
-			}
+		$flag_note = "\n\nNote: If your search or replacement string starts with '--', use the flag syntax instead:"
+			. "\n  wp search-replace --old='--text' --new='replacement'";
+		if ( null === $old || '' === $old ) {
 			// new value is allowed to be empty.
-			if ( null === $new ) {
-				$missing[] = '<new>';
-			}
-			$error_msg = count( $missing ) === 2
+			$error_msg = null === $new
 				? 'Please provide both <old> and <new> arguments.'
-				: sprintf( 'Please provide the %s argument.', $missing[0] );
-
-			$error_msg .= "\n\nNote: If your search or replacement string starts with '--', use the flag syntax instead:"
-				. "\n  wp search-replace --old='--text' --new='replacement'";
-
-			WP_CLI::error( $error_msg );
+				: 'Please provide the <old> argument.';
+			WP_CLI::error( $error_msg . $flag_note );
+		}
+		if ( null === $new ) {
+			WP_CLI::error( 'Please provide the <new> argument.' . $flag_note );
 		}
 
 		$total                 = 0;
@@ -359,7 +354,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$default_regex_delimiter = false;
 
 		if ( null !== $this->regex ) {
-			$this->regex_flags     = Utils\get_flag_value( $assoc_args, 'regex-flags', false );
+			$this->regex_flags     = Utils\get_flag_value( $assoc_args, 'regex-flags', '' );
 			$this->regex_delimiter = Utils\get_flag_value( $assoc_args, 'regex-delimiter', '' );
 			if ( '' === $this->regex_delimiter ) {
 				$this->regex_delimiter   = chr( 1 );
@@ -414,7 +409,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			: STDOUT;
 
 		$export = Utils\get_flag_value( $assoc_args, 'export' );
-		if ( null !== $export ) {
+		if ( null !== $export && false !== $export ) {
 			if ( $this->dry_run ) {
 				WP_CLI::error( 'You cannot supply --dry-run and --export at the same time.' );
 			}
@@ -438,7 +433,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		$log = Utils\get_flag_value( $assoc_args, 'log' );
-		if ( null !== $log ) {
+		if ( null !== $log && false !== $log ) {
 			if ( true === $log || '-' === $log ) {
 				$this->log_handle = $stdout_handle;
 			} else {
@@ -641,12 +636,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 					}
 				}
 
-				if ( $count && ! $this->dry_run && ! $this->export_handle ) {
+				if ( $count && ! $this->dry_run ) {
 					$stats_outdated = true;
 				}
 
 				if ( $this->report && ( $count || ! $this->report_changed_only ) ) {
-					$report[] = array( $table, $col, $count, $type );
+					$report[] = array( $table, $col, (string) $count, $type );
 				}
 
 				$total += $count;
@@ -690,8 +685,14 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 	}
 
+	/**
+	 * @param string $table Table name.
+	 * @param string $old   Old value to match.
+	 * @param string $new   New value to replace the old value with.
+	 * @return array{0: list<array{0: string, 1: string, 2: string, 3: string}>, 1: int}
+	 */
 	private function php_export_table( $table, $old, $new ) {
-		list( $primary_keys, $columns, $all_columns ) = self::get_columns( $table );
+		list( $primary_keys, , $all_columns ) = self::get_columns( $table );
 
 		$chunk_size = getenv( 'BEHAT_RUN' ) ? 10 : 1000;
 		$args       = array(
@@ -708,7 +709,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		$rows = array();
-		foreach ( new Iterators\Table( $args ) as $i => $row ) {
+		foreach ( new Iterators\Table( $args ) as $row ) {
 			$row_fields = array();
 			foreach ( $all_columns as $col ) {
 				$value = $row->$col;
@@ -735,7 +736,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$total_cols   = 0;
 		foreach ( $col_counts as $col => $col_count ) {
 			if ( $this->report && ( $col_count || ! $this->report_changed_only ) ) {
-				$table_report[] = array( $table, $col, $col_count, 'PHP' );
+				$table_report[] = array( $table, $col, (string) $col_count, 'PHP' );
 			}
 			if ( $col_count ) {
 				++$total_cols;
@@ -751,6 +752,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return array( $table_report, $total_rows );
 	}
 
+	/**
+	 * @param string       $col          Column name.
+	 * @param list<string> $primary_keys Primary key column names.
+	 * @param string       $table        Table name.
+	 * @param string       $old          Old value to match.
+	 * @param string       $new          New value to replace the old value with.
+	 * @param int|null     $match_count  Optional precomputed count of matching rows.
+	 * @return int Number of affected rows.
+	 */
 	private function sql_handle_col( $col, $primary_keys, $table, $old, $new, $match_count = null ) {
 		global $wpdb;
 
@@ -773,20 +783,30 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$count = $match_count;
 			} elseif ( $has_json ) {
 				// Single query with OR to avoid counting rows that match both forms twice.
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql LIKE BINARY %s OR $col_sql LIKE BINARY %s;", '%' . self::esc_like( $old ) . '%', '%' . self::esc_like( $old_json ) . '%' ) );
+				$sql = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' )
+					. " OR $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s;', '%' . self::esc_like( $old_json ) . '%' );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$count = (int) $wpdb->get_var( $sql );
 			} elseif ( ! $this->log_handle ) {
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql LIKE BINARY %s;", '%' . self::esc_like( $old ) . '%' ) );
+				$sql = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s;', '%' . self::esc_like( $old ) . '%' );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above
+				$count = (int) $wpdb->get_var( $sql );
 			}
 		} else {
 			if ( $has_json ) {
 				// Single nested REPLACE handles both plain and JSON-encoded forms in one pass.
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->query( $wpdb->prepare( "UPDATE $table_sql SET $col_sql = REPLACE(REPLACE($col_sql, %s, %s), %s, %s);", $old, $new, $old_json, $new_json ) );
+				$sql = "UPDATE $table_sql SET $col_sql = REPLACE(REPLACE($col_sql"
+					. $wpdb->prepare( ', %s, %s), %s, %s);', $old, $new, $old_json, $new_json );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$count = (int) $wpdb->query( $sql );
 			} else {
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$count = (int) $wpdb->query( $wpdb->prepare( "UPDATE $table_sql SET $col_sql = REPLACE($col_sql, %s, %s);", $old, $new ) );
+				$sql = "UPDATE $table_sql SET $col_sql = REPLACE($col_sql"
+					. $wpdb->prepare( ', %s, %s);', $old, $new );
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$count = (int) $wpdb->query( $sql );
 			}
 			if ( $wpdb->last_error ) {
 				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
@@ -800,6 +820,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return $count;
 	}
 
+	/**
+	 * @param string       $col                   Column name.
+	 * @param list<string> $primary_keys          Primary key column names.
+	 * @param string       $table                 Table name.
+	 * @param string       $old                   Old value to match.
+	 * @param string       $new                   New value to replace the old value with.
+	 * @param list<string> $enum_set_primary_keys Primary key column names of type ENUM or SET.
+	 * @return int Number of affected rows.
+	 */
 	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys = array() ) {
 		global $wpdb;
 
@@ -868,7 +897,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 						$col_value = $row[ $pk_count ];
 					} else {
 						$where_sql = '';
-						foreach ( (array) $keys as $k => $v ) {
+						/** @var array<string, string> $key_pairs */
+						$key_pairs = (array) $keys;
+						foreach ( $key_pairs as $k => $v ) {
 							if ( '' !== $where_sql ) {
 								$where_sql .= ' AND ';
 							}
@@ -986,16 +1017,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 				}
 
 				if ( $in_transaction ) {
-					$count         += $this->commit_or_replay_batch( $table, $col, $tx_batch, $tx_thread_id );
-					$in_transaction = false;
-					$tx_thread_id   = 0;
-					$tx_batch       = array();
-					$tx_bytes       = 0;
+					$count += $this->commit_or_replay_batch( $table, $col, $tx_batch, $tx_thread_id );
 				}
 			} catch ( \Throwable $e ) {
 				if ( $in_transaction ) {
 					$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
-					$in_transaction = false;
 				}
 				throw $e;
 			}
@@ -1019,6 +1045,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 				for ( $i = 0; $i <= $last_key_index; $i++ ) {
 					$k = $primary_keys[ $i ];
+					/** @var string $v */
 					$v = $last_row[ $i ];
 
 					$key_expr  = self::esc_sql_ident( $k );
@@ -1054,10 +1081,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return $count;
 	}
 
+	/**
+	 * @param string                     $table Table name.
+	 * @param list<array<string, mixed>> $rows  Rows to write as SQL INSERT statements.
+	 * @return void
+	 */
 	private function write_sql_row_fields( $table, $rows ) {
 		global $wpdb;
 
-		if ( empty( $rows ) ) {
+		if ( empty( $rows ) || ! $this->export_handle ) {
 			return;
 		}
 
@@ -1068,7 +1100,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$insert .= ') VALUES ';
 		$insert .= "\n";
 
-		$sql    = $insert;
+		$sql    = '';
 		$values = array();
 
 		$index              = 1;
@@ -1091,29 +1123,22 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 			// Add new insert statement if needed. Before this we close the previous with semicolon and write statement to sql-file.
 			// "Statement break" is needed:
-			//      1. When the loop is running every nth time (where n is insert statement size, $export_index_size). Remainder is zero also on first round, so it have to be excluded.
-			//          $index % $export_insert_size == 0 && $index > 0
+			//      1. When the loop is running every nth time (where n is insert statement size, $export_insert_size).
+			//          $index % $export_insert_size == 0
 			//      2. Or when the loop is running last time
 			//          $index == $count
-			if ( ( 0 === $index % $export_insert_size && $index > 0 ) || $index === $count ) {
+			if ( 0 === $index % $export_insert_size || $index === $count ) {
 				$sql .= ";\n";
 
-				if ( method_exists( $wpdb, 'remove_placeholder_escape' ) ) {
-					// since 4.8.3
-
-					// @phpstan-ignore method.nonObject
-					$sql = $wpdb->remove_placeholder_escape( $wpdb->prepare( $sql, array_values( $values ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
-				} else {
-					// 4.8.2 or less
-					// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
-					$sql = $wpdb->prepare( $sql, array_values( $values ) );
+				if ( ! empty( $values ) ) {
+					$sql = $wpdb->remove_placeholder_escape( $wpdb->prepare( $sql, $values ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- verified inputs above
 				}
 
-				fwrite( $this->export_handle, $sql );
+				fwrite( $this->export_handle, $insert . $sql );
 
 				// If there is still rows to loop, reset $sql and $values variables.
 				if ( $count > $index ) {
-					$sql    = $insert;
+					$sql    = '';
 					$values = array();
 				}
 			} else { // Otherwise just add comma and new line
@@ -1124,6 +1149,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 	}
 
+	/**
+	 * @param string $table Table name.
+	 * @return array{0: list<string>, 1: list<string>, 2: list<string>, 3: list<string>}
+	 */
 	private static function get_columns( $table ) {
 		global $wpdb;
 
@@ -1176,9 +1205,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * The cost of these checks is dominated by reading the table, so doing them in one
 	 * query rather than one or two queries per column makes large tables much faster.
 	 *
-	 * @param string   $table   Table name.
-	 * @param string[] $columns Column names.
-	 * @param string   $old     Search string.
+	 * @param string       $table   Table name.
+	 * @param list<string> $columns Column names.
+	 * @param string       $old     Search string.
 	 * @return array<string, array{matches: int, serialized: bool}>|null Stats per column, or null if they could not be determined.
 	 */
 	private static function get_column_stats( $table, $columns, $old ) {
@@ -1192,11 +1221,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$selects  = array();
 		foreach ( $columns as $col ) {
 			$col_sql = self::esc_sql_ident( $col );
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-			$match = $wpdb->prepare( "$col_sql LIKE BINARY %s", '%' . self::esc_like( $old ) . '%' );
+			$match   = $col_sql . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
 			if ( $old_json !== $old ) {
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-				$match = "( $match OR " . $wpdb->prepare( "$col_sql LIKE BINARY %s", '%' . self::esc_like( $old_json ) . '%' ) . ' )';
+				$match = "( $match OR $col_sql" . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old_json ) . '%' ) . ' )';
 			}
 			$selects[] = "SUM( $match )";
 			$selects[] = "MAX( $col_sql REGEXP '^[aiOs]:[1-9]' )";
@@ -1206,10 +1233,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$wpdb->last_error = '';
 		$suppress_errors  = $wpdb->suppress_errors();
 		$sql              = 'SELECT ' . implode( ', ', $selects ) . " FROM $table_sql";
+		/** @var list<int|string|null>|null $row */
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
 		$row = $wpdb->get_row( $sql, ARRAY_N );
 		$wpdb->suppress_errors( $suppress_errors );
 
+		// @phpstan-ignore booleanOr.leftAlwaysFalse (wpdb::get_row() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 		if ( $wpdb->last_error || ! is_array( $row ) ) {
 			// E.g. the regex fails for some column; fall back to checking the columns one by one.
 			$wpdb->last_error = '';
@@ -1227,6 +1256,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return $stats;
 	}
 
+	/**
+	 * @param string $type Column type from DESCRIBE.
+	 * @return bool
+	 */
 	private static function is_text_col( $type ) {
 		foreach ( array( 'text', 'varchar' ) as $token ) {
 			if ( false !== stripos( $type, $token ) ) {
@@ -1237,20 +1270,14 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return false;
 	}
 
+	/**
+	 * @param string $old Text to escape for use in a LIKE clause.
+	 * @return string
+	 */
 	private static function esc_like( $old ) {
 		global $wpdb;
 
-		// Remove notices in 4.0 and support backwards compatibility
-		if ( method_exists( $wpdb, 'esc_like' ) ) {
-			// 4.0
-			$old = $wpdb->esc_like( $old );
-		} else {
-			// Note: this double escaping is actually necessary, even though `esc_like()` will be used in a `prepare()`.
-			// @phpstan-ignore function.deprecated
-			$old = like_escape( esc_sql( $old ) ); // phpcs:ignore WordPress.WP.DeprecatedFunctions.like_escapeFound -- BC-layer for WP 3.9 or less.
-		}
-
-		return $old;
+		return $wpdb->esc_like( $old );
 	}
 
 	/**
@@ -1298,7 +1325,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return 0;
 		}
 
-		return (int) $wpdb->dbh->thread_id;
+		return $wpdb->dbh->thread_id;
 	}
 
 	/**
@@ -1318,10 +1345,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Replays a batch of updates row-by-row in autocommit mode after a transaction rollback or reconnect.
 	 *
-	 * @param string                                                         $table     Table name.
-	 * @param string                                                         $col       Column name.
-	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch     Pending updates `[ $where, $new_val, $old_val ]`.
-	 * @param bool                                                           $match_old When true, restrict each UPDATE with `AND col = $old_val` (CAS) so already-committed rows are not rewritten.
+	 * @param string                                                          $table     Table name.
+	 * @param string                                                          $col       Column name.
+	 * @param array<int, array{0: array<string, string>, 1: mixed, 2: mixed}> $batch     Pending updates `[ $where, $new_val, $old_val ]`.
+	 * @param bool                                                            $match_old When true, restrict each UPDATE with `AND col = $old_val` (CAS) so already-committed rows are not rewritten.
 	 * @return int Number of successfully applied updates.
 	 */
 	private function replay_updates_autocommit( $table, $col, array $batch, $match_old = false ) {
@@ -1369,10 +1396,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Commits an open transaction batch if the mysqli session is intact, or replays in autocommit mode on failure.
 	 *
-	 * @param string                                                         $table        Table name.
-	 * @param string                                                         $col          Column name.
-	 * @param array<int, array{0: array<string, mixed>, 1: mixed, 2: mixed}> $batch        Pending updates `[ $where, $new_val, $old_val ]`.
-	 * @param int                                                            $tx_thread_id Expected mysqli thread ID.
+	 * @param string                                                          $table        Table name.
+	 * @param string                                                          $col          Column name.
+	 * @param array<int, array{0: array<string, string>, 1: mixed, 2: mixed}> $batch        Pending updates `[ $where, $new_val, $old_val ]`.
+	 * @param int                                                             $tx_thread_id Expected mysqli thread ID.
 	 * @return int Number of committed updates.
 	 */
 	private function commit_or_replay_batch( $table, $col, array $batch, $tx_thread_id ) {
@@ -1391,7 +1418,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$wpdb->last_error = '';
 		$committed        = $wpdb->query( 'COMMIT AND NO CHAIN NO RELEASE' );
-		$commit_errno     = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? (int) $wpdb->dbh->errno : 0;
+		$commit_errno     = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? $wpdb->dbh->errno : 0;
 		$reconnected      = ( 0 !== $tx_thread_id && self::get_mysqli_thread_id() !== $tx_thread_id );
 		$ambiguous        = $reconnected || in_array( $commit_errno, array( 2006, 2013 ), true );
 
@@ -1399,6 +1426,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			// Connection dropped during COMMIT: the server may have applied the batch before disconnecting.
 			// On tables that may have triggers, do not replay blindly to avoid firing triggers twice.
 			if ( self::table_has_triggers( $table ) ) {
+				// @phpstan-ignore ternary.alwaysFalse (wpdb::query() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 				$wpdb->last_error = $wpdb->last_error ?: 'Lost connection during COMMIT; batch outcome is unknown on a table that may have triggers.';
 				$this->record_update_error( $table, $col );
 				return 0;
@@ -1407,6 +1435,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return $this->replay_updates_autocommit( $table, $col, $batch, true );
 		}
 
+		// @phpstan-ignore notIdentical.alwaysFalse (wpdb::query() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 		if ( false === $committed || '' !== $wpdb->last_error ) {
 			$wpdb->query( 'ROLLBACK AND NO CHAIN NO RELEASE' );
 			return $this->replay_updates_autocommit( $table, $col, $batch );
@@ -1422,6 +1451,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @return bool
 	 */
 	private static function can_start_transaction() {
+		/** @var \wpdb $wpdb */
 		global $wpdb;
 
 		if ( ! isset( $wpdb->dbh ) || ! ( $wpdb->dbh instanceof \mysqli ) ) {
@@ -1431,6 +1461,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$prev_suppress    = $wpdb->suppress_errors( true );
 		$wpdb->last_error = '';
 		$autocommit       = $wpdb->get_var( 'SELECT @@autocommit' );
+		// @phpstan-ignore notIdentical.alwaysFalse (wpdb::get_var() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 		if ( '' !== $wpdb->last_error || '1' !== (string) $autocommit ) {
 			$wpdb->last_error = '';
 			$wpdb->suppress_errors( $prev_suppress );
@@ -1441,7 +1472,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		// fails with MySQL/MariaDB error 1568 when a transaction is already active, while leaving
 		// any caller-owned active transaction intact and uncommitted.
 		$wpdb->last_error = '';
-		$probe_ok         = ( false !== $wpdb->query( 'SET TRANSACTION READ WRITE' ) && '' === $wpdb->last_error );
+		$probe_ok         = ( false !== $wpdb->query( 'SET TRANSACTION READ WRITE' ) && '' === $wpdb->last_error ); // @phpstan-ignore identical.alwaysTrue (wpdb::query() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 		$wpdb->last_error = '';
 		$wpdb->suppress_errors( $prev_suppress );
 
@@ -1478,8 +1509,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return false;
 		}
 
-		$grant_db  = '' !== $target_matches[1] ? $target_matches[1] : $target_matches[2];
-		$grant_tbl = '' !== $target_matches[3] ? $target_matches[3] : ( isset( $target_matches[4] ) ? $target_matches[4] : '' );
+		$grant_db  = isset( $target_matches[1] ) && '' !== $target_matches[1] ? $target_matches[1] : ( $target_matches[2] ?? '' );
+		$grant_tbl = isset( $target_matches[3] ) && '' !== $target_matches[3] ? $target_matches[3] : ( $target_matches[4] ?? '' );
 
 		if ( '*' !== $grant_tbl ) {
 			return false;
@@ -1524,6 +1555,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @return bool
 	 */
 	private static function table_has_triggers( $table ) {
+		/** @var \wpdb $wpdb */
 		global $wpdb;
 
 		if ( ! isset( $wpdb->dbh ) || ! ( $wpdb->dbh instanceof \mysqli ) ) {
@@ -1538,7 +1570,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$prev_suppress    = $wpdb->suppress_errors( true );
 			$wpdb->last_error = '';
 			$partial_revokes  = $wpdb->get_var( 'SELECT @@partial_revokes' );
-			$has_partial_rev  = ( '' === $wpdb->last_error && ( '1' === (string) $partial_revokes || 'ON' === strtoupper( (string) $partial_revokes ) ) );
+			$has_partial_rev  = ( '' === $wpdb->last_error && ( '1' === (string) $partial_revokes || 'ON' === strtoupper( (string) $partial_revokes ) ) ); // @phpstan-ignore identical.alwaysTrue (wpdb::get_var() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 			$wpdb->last_error = '';
 			$grants           = $has_partial_rev ? array() : $wpdb->get_col( 'SHOW GRANTS FOR CURRENT_USER()' );
 			$grants_error     = $wpdb->last_error;
@@ -1546,6 +1578,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$wpdb->suppress_errors( $prev_suppress );
 
 			// Conservatively retain rescans whenever `partial_revokes` is enabled or any REVOKE row appears.
+			// @phpstan-ignore identical.alwaysTrue (wpdb::get_col() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 			if ( ! $has_partial_rev && '' === $grants_error && is_array( $grants ) ) {
 				foreach ( $grants as $grant ) {
 					if ( ! is_string( $grant ) ) {
@@ -1572,6 +1605,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$triggers         = $wpdb->get_results( $wpdb->prepare( 'SHOW TRIGGERS LIKE %s', self::esc_like( $table ) ) );
 		$wpdb->suppress_errors( $prev_suppress );
 
+		// @phpstan-ignore notIdentical.alwaysFalse (wpdb::get_results() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
 		if ( '' !== $wpdb->last_error || ! is_array( $triggers ) ) {
 			return true;
 		}
@@ -1611,6 +1645,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 */
 	private static function esc_sql_value( $values ) {
 		$quote = static function ( $v ) {
+			/** @var string $v */
 			return "'" . esc_sql( $v ) . "'";
 		};
 
@@ -1624,9 +1659,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Gets the color codes from the options if any, and returns the passed in array colorized with 2 elements per entry, a color code (or '') and a reset (or '').
 	 *
-	 * @param array $assoc_args The associative argument array passed to the command.
-	 * @param array $colors Array of default percent color code strings keyed by the color contexts.
-	 * @return array Array containing 2-element arrays keyed to the input $colors array.
+	 * @param array<string, bool|string> $assoc_args The associative argument array passed to the command.
+	 * @param array<string, string>      $colors     Array of default percent color code strings keyed by the color contexts.
+	 * @return array<string, array{0: string, 1: string}> Array containing 2-element arrays keyed to the input $colors array.
 	 */
 	private function get_colors( $assoc_args, $colors ) {
 		$color_reset = WP_CLI::colorize( '%n' );
@@ -1641,29 +1676,31 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$color_codes_regex = '/^(?:%[' . $color_codes . '])*$/';
 
-		foreach ( array_keys( $colors ) as $color_col ) {
+		$colorized = array();
+		foreach ( $colors as $color_col => $color ) {
 			$col_color_flag = Utils\get_flag_value( $assoc_args, $color_col . '_color' );
 			if ( null !== $col_color_flag ) {
+				$col_color_flag = (string) $col_color_flag;
 				if ( ! preg_match( $color_codes_regex, $col_color_flag, $matches ) ) {
 					WP_CLI::warning( "Unrecognized percent color code '$col_color_flag' for '{$color_col}_color'." );
 				} else {
-					$colors[ $color_col ] = $matches[0];
+					$color = $matches[0];
 				}
 			}
-			$colors[ $color_col ] = $colors[ $color_col ] ? array( WP_CLI::colorize( $colors[ $color_col ] ), $color_reset ) : array( '', '' );
+			$colorized[ $color_col ] = $color ? array( WP_CLI::colorize( $color ), $color_reset ) : array( '', '' );
 		}
 
-		return $colors;
+		return $colorized;
 	}
 
-	/*
+	/**
 	 * Logs the difference between old match and new replacement for SQL replacement.
 	 *
-	 * @param string $col Column being processed.
-	 * @param array $primary_keys Primary keys for table.
-	 * @param string $table Table being processed.
-	 * @param string $old Old value to match.
-	 * @param string $new New value to replace the old value with.
+	 * @param string       $col          Column being processed.
+	 * @param list<string> $primary_keys Primary keys for table.
+	 * @param string       $table        Table being processed.
+	 * @param string       $old          Old value to match.
+	 * @param string       $new          New value to replace the old value with.
 	 * @return int Count of changed rows.
 	 */
 	private function log_sql_diff( $col, $primary_keys, $table, $old, $new ) {
@@ -1677,9 +1714,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$table_sql = self::esc_sql_ident( $table );
 		$col_sql   = self::esc_sql_ident( $col );
+		$sql       = "SELECT {$primary_keys_sql}{$col_sql} FROM {$table_sql} WHERE {$col_sql}"
+			. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
 
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-		$results = $wpdb->get_results( $wpdb->prepare( "SELECT {$primary_keys_sql}{$col_sql} FROM {$table_sql} WHERE {$col_sql} LIKE BINARY %s", '%' . self::esc_like( $old ) . '%' ), ARRAY_N );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above
+		$results = $wpdb->get_results( $sql, ARRAY_N );
 
 		if ( empty( $results ) ) {
 			return 0;
@@ -1697,15 +1736,16 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return count( $results );
 	}
 
-	/*
+	/**
 	 * Logs the difference between old matches and new replacements at the end of a PHP (regex) replacement of a database row.
 	 *
-	 * @param string $col Column being processed.
-	 * @param array $keys Associative array (or object) of primary key names and their values for the row being processed.
-	 * @param string $table Table being processed.
-	 * @param string $old Old value to match.
-	 * @param string $new New value to replace the old value with.
-	 * @param array $log_data Array of data strings before replacements.
+	 * @param string                      $col      Column being processed.
+	 * @param array<string, mixed>|object $keys     Associative array (or object) of primary key names and their values for the row being processed.
+	 * @param string                      $table    Table being processed.
+	 * @param string                      $old      Old value to match.
+	 * @param string                      $new      New value to replace the old value with.
+	 * @param string[]                    $log_data Array of data strings before replacements.
+	 * @return void
 	 */
 	private function log_php_diff( $col, $keys, $table, $old, $new, $log_data ) {
 		if ( $this->regex ) {
@@ -1731,11 +1771,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Returns the arrays of old matches and new replacements based on the passed-in matches, with context.
 	 *
-	 * @param string $search_regex The search regular expression.
-	 * @param string $old_data Existing data being processed.
-	 * @param array $old_matches Old matches array returned by `preg_match_all()`.
-	 * @param string $new New value to replace the old value with.
-	 * @return array Two element array containing the array of old match log strings and the array of new replacement log strings with before/after contexts.
+	 * @param string                                      $search_regex The search regular expression.
+	 * @param string                                      $old_data     Existing data being processed.
+	 * @param array<int|string, list<array{string, int}>> $old_matches  Old matches array returned by `preg_match_all()`.
+	 * @param string                                      $new          New value to replace the old value with.
+	 * @return array{0: array<int, string>, 1: array<int, string>} Two element array containing the array of old match log strings and the array of new replacement log strings with before/after contexts.
 	 */
 	private function log_bits( $search_regex, $old_data, $old_matches, $new ) {
 		$encoding = $this->log_encoding;
@@ -1748,12 +1788,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$i           = 0;
 		$diff        = 0;
 		$new_matches = array();
-		$new_data    = preg_replace_callback(
+		$new_data    = (string) preg_replace_callback(
 			$search_regex,
 			static function ( $matches ) use ( $old_matches, $new, $is_regex, &$new_matches, &$i, &$diff ) {
 				if ( $is_regex ) {
 					// Sub in any back references, "$1", "\2" etc, in the replacement string.
-					$new = preg_replace_callback(
+					$new = (string) preg_replace_callback(
 						'/(?<!\\\\)(?:\\\\\\\\)*((?:\\\\|\\$)[0-9]{1,2}|\\${[0-9]{1,2}\\})/',
 						static function ( $m ) use ( $matches ) {
 							$idx = (int) str_replace( array( '\\', '$', '{', '}' ), '', $m[0] );
@@ -1804,8 +1844,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 			if ( $this->log_after_context ) {
 				$old_end_offset = $old_offset + strlen( $old_match );
 				$new_end_offset = $new_offset + strlen( $new_match );
-				$old_after      = safe_substr( substr( $old_data, $old_end_offset ), 0, $this->log_after_context, false /*is_width*/, $encoding );
-				$new_after      = safe_substr( substr( $new_data, $new_end_offset ), 0, $this->log_after_context, false /*is_width*/, $encoding );
+				$old_after      = (string) safe_substr( substr( $old_data, $old_end_offset ), 0, $this->log_after_context, false /*is_width*/, $encoding );
+				$new_after      = (string) safe_substr( substr( $new_data, $new_end_offset ), 0, $this->log_after_context, false /*is_width*/, $encoding );
 				// To lessen context duplication in output, shorten the after context if it overlaps with the next match.
 				if ( $i + 1 < $match_cnt && $old_end_offset + strlen( $old_after ) > $old_matches[0][ $i + 1 ][1] ) {
 					$old_after       = substr( $old_after, 0, $old_matches[0][ $i + 1 ][1] - $old_end_offset );
@@ -1831,14 +1871,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 		return array( $old_bits, $new_bits );
 	}
 
-	/*
+	/**
 	 * Outputs the log strings.
 	 *
-	 * @param string $col Column being processed.
-	 * @param array $keys Associative array (or object) of primary key names and their values for the row being processed.
-	 * @param string $table Table being processed.
-	 * @param array $old_bits Array of old match log strings.
-	 * @param array $new_bits Array of new replacement log strings.
+	 * @param string                                  $col      Column being processed.
+	 * @param array<string, mixed>|object|string|null $keys     Associative array (or object) of primary key names and their values for the row being processed, or a formatted key string.
+	 * @param string                                  $table    Table being processed.
+	 * @param string[]                                $old_bits Array of old match log strings.
+	 * @param string[]                                $new_bits Array of new replacement log strings.
+	 * @return void
 	 */
 	private function log_write( $col, $keys, $table, $old_bits, $new_bits ) {
 		if ( ! $this->log_handle ) {

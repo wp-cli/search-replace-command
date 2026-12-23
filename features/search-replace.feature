@@ -707,6 +707,94 @@ Feature: Do global search/replace
       """
     And STDERR should be empty
 
+  @require-mysql
+  Scenario: SQL search / replace and logging handle table and column names containing percent signs
+    Given a WP install
+    And a percent_ident.sql file:
+      """
+      CREATE TABLE `wp_table_%s` (
+        `id_%s` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `rate_%s` TEXT,
+        `discount%` TEXT,
+        `double_%%` TEXT,
+        PRIMARY KEY (`id_%s`)
+      );
+      INSERT INTO `wp_table_%s` (`rate_%s`, `discount%`, `double_%%`) VALUES
+        ('https://old.example/1', 'https://old.example/1', 'https://old.example/1'),
+        ('https:\\/\\/old.example\\/2', 'plain-old 50%', 'untouched');
+      """
+
+    When I run `wp db query "SOURCE percent_ident.sql;"`
+    Then STDERR should be empty
+
+    # Pass --verbose so sql_handle_col() runs its own COUNT queries directly instead of reusing get_column_stats().
+    When I run `wp search-replace 'https://old.example' 'https://new.example' 'wp_table_%s' --all-tables-with-prefix --verbose --dry-run --log=percent.log --format=count`
+    Then STDOUT should be:
+      """
+      4
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.rate_%s:1
+      < https://old.example/1
+      > https://new.example/1
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.rate_%s:2
+      < https:\/\/old.example\/2
+      > https:\/\/new.example\/2
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.discount%:1
+      """
+    And the percent.log file should contain:
+      """
+      wp_table_%s.double_%%:1
+      """
+    And STDERR should be empty
+
+    # Plain (non-JSON-differing) dry run without --log exercises the single-LIKE COUNT query.
+    When I run `wp search-replace 'plain-old' 'plain-new' 'wp_table_%s' --all-tables-with-prefix --verbose --dry-run --format=count`
+    Then STDOUT should be:
+      """
+      1
+      """
+    And STDERR should be empty
+
+    # Nested REPLACE (plain + JSON-encoded) and single REPLACE (with literal `%` in values).
+    When I run `wp search-replace 'https://old.example' 'https://new.example' 'wp_table_%s' --all-tables-with-prefix --verbose --format=count`
+    Then STDOUT should be:
+      """
+      4
+      """
+    And STDERR should be empty
+
+    When I run `wp search-replace 'plain-old 50%' 'plain-new 75%' 'wp_table_%s' --all-tables-with-prefix --verbose --format=count`
+    Then STDOUT should be:
+      """
+      1
+      """
+    And STDERR should be empty
+
+    Given a check-percent.php file:
+      """
+      <?php
+      global $wpdb;
+      $rows = $wpdb->get_results( 'SELECT `id_%s`, `rate_%s`, `discount%`, `double_%%` FROM `wp_table_%s` ORDER BY `id_%s` ASC', ARRAY_N );
+      foreach ( (array) $rows as $row ) {
+          echo implode( '|', $row ) . "\n";
+      }
+      """
+    When I run `wp eval-file check-percent.php`
+    Then STDOUT should be:
+      """
+      1|https://new.example/1|https://new.example/1|https://new.example/1
+      2|https:\/\/new.example\/2|plain-new 75%|untouched
+      """
+    And STDERR should be empty
+
   @require-mysql @suppress_report__only_changes
   Scenario: Suppress report or only report changes
     Given a WP install
@@ -1216,6 +1304,60 @@ Feature: Do global search/replace
       > Just another WP site
       """
     And STDERR should be empty
+
+  Scenario: Passing --no-export and --no-log disables exporting and logging
+    Given a WP install
+    And I run `wp post create --post_title=no-flag-target --porcelain`
+    And save STDOUT as {POST_ID}
+
+    When I run `wp search-replace no-flag-target no-flag-replaced wp_posts --include-columns=post_title,post_content --dry-run --no-export`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column     | Replacements | Type |
+      | wp_posts | post_title | 1            | SQL  |
+    And STDOUT should contain:
+      """
+      Success: 1 replacement to be made.
+      """
+    And STDERR should be empty
+
+    When I run `wp search-replace no-flag-target no-flag-replaced wp_posts --include-columns=post_title,post_content --dry-run --no-log`
+    Then STDOUT should be a table containing rows:
+      | Table    | Column       | Replacements | Type |
+      | wp_posts | post_title   | 1            | SQL  |
+      | wp_posts | post_content | 0            | SQL  |
+    And STDOUT should contain:
+      """
+      Success: 1 replacement to be made.
+      """
+    And STDOUT should not contain:
+      """
+      wp_posts.post_title:
+      """
+    And STDERR should be empty
+
+    # Use --precise so the affected-row count is 1 on both MySQL and SQLite (SQLite counts all matched rows on UPDATE without WHERE).
+    When I run `wp search-replace no-flag-target no-flag-replaced wp_posts --include-columns=post_title,post_content --precise --no-export --no-log`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+    And STDOUT should not contain:
+      """
+      exported to
+      """
+    And STDOUT should not contain:
+      """
+      wp_posts.post_title:
+      """
+    And STDERR should be empty
+
+    # Flush any persistent object cache since search-replace updates the database directly.
+    When I run `wp eval 'wp_cache_flush();'`
+    And I run `wp post get {POST_ID} --field=title`
+    Then STDOUT should be:
+      """
+      no-flag-replaced
+      """
 
   # Regression test for https://github.com/wp-cli/search-replace-command/issues/58
   @require-mysql
@@ -2117,6 +2259,64 @@ Feature: Do global search/replace
       """
       Success: Made 501 replacements.
       """
+
+  @require-mysql
+  Scenario: Column stats handle column names containing percent signs
+    Given a WP install
+    And a percent_col.sql file:
+      """
+      CREATE TABLE `wp_percent_col` (
+        `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `rate_%s` TEXT,
+        `discount%` TEXT,
+        `double_%%` TEXT,
+        `label` TEXT,
+        PRIMARY KEY (`id`)
+      );
+      INSERT INTO `wp_percent_col` (`rate_%s`, `discount%`, `double_%%`, `label`) VALUES
+        ('https://old.example/1', 'https://old.example/1', 'https://old.example/1', 'plain-old'),
+        ('https:\\/\\/old.example\\/2', 'untouched', 'untouched', 'untouched');
+      """
+
+    When I run `wp db query "SOURCE percent_col.sql;"`
+    Then STDERR should be empty
+
+    # Dry run (without --regex or --verbose) reads counts directly from get_column_stats(),
+    # exercising both the plain and JSON-encoded LIKE BINARY branches on `%` column names.
+    # (cli\Table::display() unescapes `%%` to `%`, so `double_%%` is checked via the total count.)
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_percent_col --all-tables-with-prefix --dry-run`
+    Then STDOUT should be a table containing rows:
+      | Table          | Column    | Replacements | Type |
+      | wp_percent_col | rate_%s   | 2            | SQL  |
+      | wp_percent_col | discount% | 1            | SQL  |
+      | wp_percent_col | label     | 0            | SQL  |
+    And STDOUT should contain:
+      """
+      Success: 4 replacements to be made.
+      """
+    And STDERR should be empty
+
+    # Precise dry run also scans via get_column_stats() before iterating matching columns in PHP.
+    When I run `wp search-replace 'https://old.example' 'https://new.example' wp_percent_col --all-tables-with-prefix --precise --dry-run --format=count`
+    Then STDOUT should be:
+      """
+      4
+      """
+    And STDERR should be empty
+
+    # Updating a sibling column skips the zero-match `%` columns using get_column_stats().
+    When I run `wp search-replace 'plain-old' 'plain-new' wp_percent_col --all-tables-with-prefix`
+    Then STDOUT should contain:
+      """
+      Success: Made 1 replacement.
+      """
+    And STDERR should be empty
+
+    When I run `wp db query "SELECT id, label FROM wp_percent_col ORDER BY id ASC;"`
+    Then STDOUT should be a table containing rows:
+      | id | label     |
+      | 1  | plain-new |
+      | 2  | untouched |
 
   @require-mysql
   Scenario: Serialized array keys are left alone by default
