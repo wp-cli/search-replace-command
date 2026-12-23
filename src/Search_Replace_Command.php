@@ -296,7 +296,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 *     fi
 	 *
 	 * @param array<string> $args Positional arguments.
-	 * @param array{'old'?: string, 'new'?: string, 'dry-run'?: bool, 'network'?: bool, 'all-tables-with-prefix'?: bool, 'all-tables'?: bool, 'export'?: string, 'export_insert_size'?: string, 'skip-tables'?: string, 'skip-columns'?: string, 'include-columns'?: string, 'precise'?: bool, 'recurse-objects'?: bool, 'verbose'?: bool, 'regex'?: bool, 'regex-flags'?: string, 'regex-delimiter'?: string, 'regex-limit'?: string, 'format': string, 'report'?: bool, 'report-changed-only'?: bool, 'log'?: string, 'before_context'?: string, 'after_context'?: string} $assoc_args Associative arguments.
+	 * @param array{'old'?: string, 'new'?: string, 'dry-run'?: bool, 'network'?: bool, 'all-tables-with-prefix'?: bool, 'all-tables'?: bool, 'export'?: bool|string, 'export_insert_size'?: string, 'skip-tables'?: string, 'skip-columns'?: string, 'include-columns'?: string, 'precise'?: bool, 'recurse-objects'?: bool, 'verbose'?: bool, 'regex'?: bool, 'regex-flags'?: string, 'regex-delimiter'?: string, 'regex-limit'?: string, 'format': string, 'report'?: bool, 'report-changed-only'?: bool, 'log'?: bool|string, 'before_context'?: string, 'after_context'?: string} $assoc_args Associative arguments.
 	 * @return void
 	 */
 	public function __invoke( $args, $assoc_args ) {
@@ -399,7 +399,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			: STDOUT;
 
 		$export = Utils\get_flag_value( $assoc_args, 'export' );
-		if ( null !== $export ) {
+		if ( null !== $export && false !== $export ) {
 			if ( $this->dry_run ) {
 				WP_CLI::error( 'You cannot supply --dry-run and --export at the same time.' );
 			}
@@ -423,7 +423,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		$log = Utils\get_flag_value( $assoc_args, 'log' );
-		if ( null !== $log ) {
+		if ( null !== $log && false !== $log ) {
 			if ( true === $log || '-' === $log ) {
 				$this->log_handle = $stdout_handle;
 			} else {
