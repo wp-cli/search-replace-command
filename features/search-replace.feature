@@ -1669,7 +1669,14 @@ Feature: Do global search/replace
       """
       <?php
       global $wpdb;
-      $wpdb->insert( 'wp_sr_key_test', array( 'id' => '1', 'url' => 'https://old.example/bar-' . str_repeat( 'x', 20000 ) ), array( '%s', '%s' ) );
+      $wpdb->insert(
+          'wp_sr_key_test',
+          array(
+              'id'  => '1',
+              'url' => 'https://old.example/bar-' . str_repeat( 'x', 20000 ),
+          ),
+          array( '%s', '%s' )
+      );
       """
     And I run `wp eval-file insert-oversized-row.php`
 
@@ -1763,15 +1770,26 @@ Feature: Do global search/replace
       """
       <?php
       global $wpdb;
-      $values = array();
+      $rows = array();
       for ( $i = 1; $i <= 499; $i++ ) {
-          $values[] = sprintf( "('%04d', 'https://old.example/%d')", $i, $i );
+          $rows[] = array(
+              'id'  => sprintf( '%04d', $i ),
+              'url' => sprintf( 'https://old.example/%d', $i ),
+          );
       }
-      $values[] = "('1', 'https://old.example/one')";
-      $values[] = "('1abc', 'https://old.example/after')";
-      foreach ( array_chunk( $values, 200 ) as $chunk ) {
-          $wpdb->query( 'INSERT INTO wp_sr_key_paged (id, url) VALUES ' . implode( ',', $chunk ) );
+      $rows[] = array(
+          'id'  => '1',
+          'url' => 'https://old.example/one',
+      );
+      $rows[] = array(
+          'id'  => '1abc',
+          'url' => 'https://old.example/after',
+      );
+      $wpdb->query( 'START TRANSACTION' );
+      foreach ( $rows as $row ) {
+          $wpdb->insert( 'wp_sr_key_paged', $row, array( '%s', '%s' ) );
       }
+      $wpdb->query( 'COMMIT' );
       """
     When I run `wp db query "CREATE TABLE wp_sr_key_paged ( id VARCHAR(10) NOT NULL PRIMARY KEY, url TEXT NOT NULL );"`
     And I run `wp eval-file insert-paged-rows.php`
@@ -2089,7 +2107,9 @@ Feature: Do global search/replace
       """php
       <?php
       $m = new ReflectionMethod( Search_Replace_Command::class, 'grant_allows_trigger_visibility' );
-      $m->setAccessible( true );
+      if ( PHP_VERSION_ID < 80100 ) {
+          $m->setAccessible( true );
+      }
       $cases = [
           [ "GRANT ALL PRIVILEGES ON *.* TO 'u'@'localhost'", 'app_db', true ],
           [ "GRANT TRIGGER ON `app_db`.* TO 'u'@'localhost'", 'app_db', true ],

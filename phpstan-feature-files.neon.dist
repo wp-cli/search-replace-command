@@ -1,0 +1,10 @@
+# Opts this package into the static analysis of the PHP blocks in its feature files.
+#
+# The defaults in `phpstan/feature-files.neon` are applied first.
+
+parameters:
+	ignoreErrors:
+		# Guarded by `PHP_VERSION_ID < 80100`, so setAccessible() is still needed on PHP < 8.1 while deprecated on PHP 8.5+.
+		-
+			identifier: method.deprecated
+			message: '#^Call to deprecated method setAccessible\(\) of class ReflectionMethod\.$#'
