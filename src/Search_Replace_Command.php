@@ -128,6 +128,29 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private $start_time;
 
 	/**
+	 * WHERE clause specifications for filtering rows during search-replace operations.
+	 *
+	 * The array is structured as [table_name => [column_name => [values]]], where each
+	 * table name maps to an array of column names, each of which maps to an array of
+	 * string values to match in the WHERE clause. If set to false, no filtering is applied.
+	 *
+	 * @var array<string, array<string, string[]>>
+	 */
+	private $where = [];
+
+	/**
+	 * Whether revisions (and their post meta) are excluded, via --no-revisions.
+	 *
+	 * @var bool
+	 */
+	private $exclude_revisions = false;
+
+	/**
+	 * @var string|false
+	 */
+	private $callback;
+
+	/**
 	 * Searches/replaces strings in the database.
 	 *
 	 * Searches through all rows in a selection of tables and replaces
@@ -210,11 +233,31 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * specify multiple columns. Table-qualified column names ("table.column")
 	 * are supported to apply the inclusion to a specific table only.
 	 *
+	 * [--where=<row-col-spec>]
+	 * : Perform the replacement on specific rows. Use semi-colon to
+	 * specify multiple specifications. Only the tables named in --where are processed.
+	 * <row-col-spec> format: <table>[,table]:[column,...]:quoted-SQL-condition
+	 * The conditions select the rows once per table, before any column is replaced, so a
+	 * replacement in a column that a condition refers to does not change the rows of the other columns.
+	 * To replace several columns of a table (or a single column in PHP when a live run
+	 * spans multiple 500-row pages and uses a subquery, --callback, or, on SQLite, a table
+	 * with triggers), the primary keys of the selected rows are held in a temporary table,
+	 * which needs the CREATE TEMPORARY TABLES privilege (and MySQL or MariaDB: on SQLite,
+	 * replace one column per run).
+	 * The primary key columns of these tables are not replaced.
+	 * Cannot be combined with --export.
+	 *
+	 * [--revisions]
+	 * : Include revisions in the search/replace. Defaults to true; pass --no-revisions to skip
+	 * posts of the `revision` post type and their post meta, in every processed site.
+	 * Cannot be combined with --export.
+	 *
 	 * [--precise]
 	 * : Force the use of PHP (instead of SQL) for all columns. By default, the command
 	 * uses fast SQL queries, but automatically switches to PHP for columns containing
 	 * serialized data. Use this flag to ensure PHP processes all columns, which is
 	 * slower but handles complex serialized data structures more reliably.
+	 * If --callback is specified, --precise is inferred.
 	 *
 	 * [--recurse-objects]
 	 * : Enable recursing into objects to replace strings. Defaults to true;
@@ -222,6 +265,17 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 *
 	 * [--verbose]
 	 * : Prints rows to the console as they're updated.
+	 *
+	 * [--callback=<user-function>]
+	 * : Runs a user-specified function on each string that contains <old> (or its JSON-encoded form, or matches it with --regex). The callback is called as follows:
+	 *   call_user_func( 'callback', $data, $new, $search_regex, $opts )
+	 *   * $data is the whole string that contains the match
+	 *   * $new is the replacement string
+	 *   * $search_regex is the regex pattern (if applicable, null otherwise)
+	 *   * $opts is an array with the 'table', the 'col' and the row's primary 'key' values.
+	 * The callback must return the new string. Cannot be combined with a finite --regex-limit.
+	 * Note that the callback also runs during --dry-run and --export, so it should avoid
+	 * side effects and should not write to STDOUT when exporting to STDOUT.
 	 *
 	 * [--regex]
 	 * : Runs the search using a regular expression (without delimiters).
@@ -235,6 +289,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 *
 	 * [--regex-limit=<regex-limit>]
 	 * : The maximum possible replacements for the regex per row (or per unserialized data bit per row). Defaults to -1 (no limit).
+	 * A finite limit cannot be combined with --callback.
 	 *
 	 * [--format=<format>]
 	 * : Render output in a particular format.
@@ -296,7 +351,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 *     fi
 	 *
 	 * @param array<string> $args Positional arguments.
-	 * @param array{'old'?: string, 'new'?: string, 'dry-run'?: bool, 'network'?: bool, 'all-tables-with-prefix'?: bool, 'all-tables'?: bool, 'export'?: bool|string, 'export_insert_size'?: string, 'skip-tables'?: string, 'skip-columns'?: string, 'include-columns'?: string, 'precise'?: bool, 'recurse-objects'?: bool, 'verbose'?: bool, 'regex'?: bool, 'regex-flags'?: string, 'regex-delimiter'?: string, 'regex-limit'?: string, 'format': string, 'report'?: bool, 'report-changed-only'?: bool, 'log'?: bool|string, 'before_context'?: string, 'after_context'?: string} $assoc_args Associative arguments.
+	 * @param array{'old'?: string, 'new'?: string, 'dry-run'?: bool, 'network'?: bool, 'all-tables-with-prefix'?: bool, 'all-tables'?: bool, 'export'?: bool|string, 'export_insert_size'?: string, 'skip-tables'?: string, 'skip-columns'?: string, 'include-columns'?: string, 'where'?: string, 'revisions'?: bool, 'precise'?: bool, 'recurse-objects'?: bool, 'verbose'?: bool, 'regex'?: bool, 'regex-flags'?: string, 'regex-delimiter'?: string, 'regex-limit'?: string, 'callback'?: bool|string, 'format': string, 'report'?: bool, 'report-changed-only'?: bool, 'log'?: bool|string, 'before_context'?: string, 'after_context'?: string} $assoc_args Associative arguments.
 	 * @return void
 	 */
 	public function __invoke( $args, $assoc_args ) {
@@ -340,6 +395,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$this->verbose         = Utils\get_flag_value( $assoc_args, 'verbose', false );
 		$this->format          = Utils\get_flag_value( $assoc_args, 'format' );
 		$this->regex           = Utils\get_flag_value( $assoc_args, 'regex', false );
+		$callback              = Utils\get_flag_value( $assoc_args, 'callback', false );
+		$this->callback        = false;
 
 		$default_regex_delimiter = false;
 
@@ -352,7 +409,8 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 		}
 
-		$regex_limit = Utils\get_flag_value( $assoc_args, 'regex-limit' );
+		$this->regex_limit = -1;
+		$regex_limit       = Utils\get_flag_value( $assoc_args, 'regex-limit' );
 		if ( null !== $regex_limit ) {
 			if ( ! preg_match( '/^(?:[0-9]+|-1)$/', $regex_limit ) || 0 === (int) $regex_limit ) {
 				WP_CLI::error( '`--regex-limit` expects a non-zero positive integer or -1.' );
@@ -383,13 +441,33 @@ class Search_Replace_Command extends WP_CLI_Command {
 			}
 		}
 
-		$this->skip_columns    = explode( ',', Utils\get_flag_value( $assoc_args, 'skip-columns', '' ) );
-		$this->skip_tables     = explode( ',', Utils\get_flag_value( $assoc_args, 'skip-tables', '' ) );
-		$this->include_columns = array_filter( explode( ',', Utils\get_flag_value( $assoc_args, 'include-columns', '' ) ) );
+		$this->skip_columns      = explode( ',', Utils\get_flag_value( $assoc_args, 'skip-columns', '' ) );
+		$this->skip_tables       = explode( ',', Utils\get_flag_value( $assoc_args, 'skip-tables', '' ) );
+		$this->include_columns   = array_filter( explode( ',', Utils\get_flag_value( $assoc_args, 'include-columns', '' ) ) );
+		$this->where             = $this->develop_where_specs( Utils\get_flag_value( $assoc_args, 'where' ) );
+		$this->exclude_revisions = ! Utils\get_flag_value( $assoc_args, 'revisions', true );
 
-		if ( $old === $new && ! $this->regex ) {
+		// A callback may still change the matching strings, so only skip without one.
+		if ( $old === $new && ! $this->regex && false === $callback ) {
 			WP_CLI::warning( "Replacement value '{$old}' is identical to search value '{$new}'. Skipping operation." );
 			WP_CLI::halt( 0 );
+		}
+
+		if ( false !== $callback ) {
+			// We must load WordPress as the function may depend on it.
+			WP_CLI::get_runner()->load_wordpress();
+			if ( ! is_string( $callback ) || ! function_exists( $callback ) ) {
+				WP_CLI::error( 'The callback function does not exist. Skipping operation.' );
+			}
+			$this->callback = $callback;
+
+			if ( isset( $assoc_args['precise'] ) && ! $php_only ) {
+				WP_CLI::error( 'PHP is required to execute a callback function. --no-precise cannot be set.' );
+			}
+			if ( $this->regex && -1 !== $this->regex_limit ) {
+				WP_CLI::error( 'You cannot supply a finite --regex-limit together with --callback.' );
+			}
+			$php_only = true;
 		}
 
 		$resolve_stream = [ \WP_CLI\Loggers\Base::class, 'resolve_stream' ];
@@ -402,6 +480,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 		if ( null !== $export && false !== $export ) {
 			if ( $this->dry_run ) {
 				WP_CLI::error( 'You cannot supply --dry-run and --export at the same time.' );
+			}
+			if ( $this->where || $this->exclude_revisions ) {
+				WP_CLI::error( 'You cannot supply --where or --no-revisions together with --export.' );
 			}
 			$export_insert_size = Utils\get_flag_value( $assoc_args, 'export_insert_size', 50 );
 			// phpcs:ignore Universal.Operators.StrictComparisons.LooseEqual -- See the code, this is deliberate.
@@ -489,6 +570,17 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		// Get table names based on leftover $args or supplied $assoc_args
 		$tables = Utils\wp_get_table_names( $args, $assoc_args );
+		// If a custom `where` conditions were passed, then exclude other tables from processing.
+		// The columns named in a --where specification are handled per table in is_column_searched().
+		if ( $this->where ) {
+			$tables = array_values( array_intersect( $tables, array_keys( $this->where ) ) );
+			foreach ( $this->where as $where_cols ) {
+				if ( isset( $where_cols['*'] ) && $this->include_columns ) {
+					WP_CLI::warning( 'Column wildcard (*) was passed to --where. But --include-columns will still restrict replacements to columns: ' . implode( ',', $this->include_columns ) );
+					break;
+				}
+			}
+		}
 
 		// Identify views so they can be skipped; views are dynamic and cannot be directly modified.
 		// The SQLite integration drop-in does not support SHOW FULL TABLES and WordPress
@@ -555,7 +647,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$columns = array_values(
 				array_filter(
 					$columns,
-					function ( $col ) use ( $table ) {
+					function ( $col ) use ( $table, $primary_keys ) {
+						// With --where, the rows are identified by their primary keys, so never replace those.
+						if ( ! empty( $this->where[ $table ] ) && in_array( $col, $primary_keys, true ) ) {
+							return false;
+						}
 						return $this->is_column_searched( $table, $col );
 					}
 				)
@@ -564,77 +660,96 @@ class Search_Replace_Command extends WP_CLI_Command {
 			// Gather what the per-column handling needs for all columns in a single table scan,
 			// instead of scanning the table several times for every column.
 			$column_stats = null;
-			if ( ! $this->regex && ! $this->verbose ) {
+			// The stats cover the whole table, so they cannot be used when --where restricts the rows.
+			if ( ! $this->regex && ! $this->verbose && ! $this->table_has_clauses( $table ) ) {
 				$column_stats = self::get_column_stats( $table, $columns, $old );
 			}
 
 			$stats_outdated = false;
 			$has_triggers   = null;
 
-			foreach ( $columns as $i => $col ) {
+			list( $key_clauses, $key_tables ) = $this->create_where_key_tables( $table, $primary_keys, $columns );
 
-				if ( $this->verbose && 'count' !== $this->format ) {
-					$this->start_time = microtime( true );
-					WP_CLI::log( sprintf( 'Checking: %s.%s', $table, $col ) );
-				}
+			try {
+				foreach ( $columns as $i => $col ) {
 
-				// A write to one column can change others in the same table, through a trigger.
-				// Only re-scan the remaining columns when the table actually has triggers.
-				if ( $stats_outdated && null !== $column_stats ) {
-					if ( null === $has_triggers ) {
-						$has_triggers = self::table_has_triggers( $table );
+					// With the rows selected up front, restrict the column to those rows only.
+					$clauses = isset( $key_clauses[ $col ] ) ? array( $key_clauses[ $col ] ) : $this->get_clauses( $table, $col );
+
+					if ( $this->verbose && 'count' !== $this->format ) {
+						$this->start_time = microtime( true );
+						WP_CLI::log( sprintf( 'Checking: %s.%s', $table, $col ) );
 					}
-					if ( $has_triggers ) {
-						$column_stats = self::get_column_stats( $table, array_slice( $columns, $i ), $old );
+
+					// A write to one column can change others in the same table, through a trigger.
+					// Only re-scan the remaining columns when the table actually has triggers.
+					if ( $stats_outdated && null !== $column_stats ) {
+						if ( null === $has_triggers ) {
+							$has_triggers = self::table_has_triggers( $table );
+						}
+						if ( $has_triggers ) {
+							$column_stats = self::get_column_stats( $table, array_slice( $columns, $i ), $old );
+						}
+						$stats_outdated = false;
 					}
-					$stats_outdated = false;
-				}
 
-				$serial_row = false;
-				$stats      = null !== $column_stats && isset( $column_stats[ $col ] ) ? $column_stats[ $col ] : null;
+					$serial_row = false;
+					$stats      = null !== $column_stats && isset( $column_stats[ $col ] ) ? $column_stats[ $col ] : null;
 
-				if ( null !== $stats ) {
-					if ( ! $php_only && ! $this->regex && $stats['serialized'] ) {
-						$serial_row = true;
+					if ( null !== $stats ) {
+						if ( ! $php_only && ! $this->regex && $stats['serialized'] ) {
+							$serial_row = true;
+						} elseif ( ! $php_only && ! $this->regex ) {
+							$serial_row = null;
+						}
 					} elseif ( ! $php_only && ! $this->regex ) {
-						$serial_row = null;
+						$col_sql          = self::esc_sql_ident( $col );
+						$wpdb->last_error = '';
+
+						$where = $clauses ? ' AND ' . implode( ' AND ', $clauses ) : '';
+						// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
+						$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiOs]:[1-9]' $where LIMIT 1" );
+
+						// When the regex triggers an error, we should fall back to PHP
+						if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
+							$serial_row = true;
+						} elseif ( $clauses && $wpdb->last_error ) { // @phpstan-ignore booleanAnd.rightAlwaysFalse (wpdb::get_row() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
+							WP_CLI::error( sprintf( "Error selecting the rows of column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+						}
 					}
-				} elseif ( ! $php_only && ! $this->regex ) {
-					$col_sql          = self::esc_sql_ident( $col );
-					$wpdb->last_error = '';
 
-					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-					$serial_row = $wpdb->get_row( "SELECT * FROM $table_sql WHERE $col_sql REGEXP '^[aiOs]:[1-9]' LIMIT 1" );
-
-					// When the regex triggers an error, we should fall back to PHP
-					if ( false !== strpos( $wpdb->last_error, 'ERROR 1139' ) ) {
-						$serial_row = true;
-					}
-				}
-
-				if ( $php_only || $this->regex || null !== $serial_row ) {
-					$type = 'PHP';
-					// Nothing to replace in a column without matches.
-					$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys );
-				} else {
-					$type = 'SQL';
-					if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
-						// The dry run count is the number of matching rows, which is already known.
-						$count = $stats['matches'];
+					if ( $php_only || $this->regex || null !== $serial_row ) {
+						$type               = 'PHP';
+						$capture_where_keys = ! $this->dry_run && ! empty( $this->where[ $table ] ) && ! isset( $key_clauses[ $col ] );
+						// Nothing to replace in a column without matches.
+						$count = null !== $stats && 0 === $stats['matches'] ? 0 : $this->php_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $enum_set_primary_keys, $capture_where_keys, $key_tables );
 					} else {
-						$count = $this->sql_handle_col( $col, $primary_keys, $table, $old, $new, $stats['matches'] ?? null );
+						$type = 'SQL';
+						if ( null !== $stats && ( 0 === $stats['matches'] || ( $this->dry_run && ! $this->log_handle ) ) ) {
+							// The dry run count is the number of matching rows, which is already known.
+							$count = $stats['matches'];
+						} else {
+							$count = $this->sql_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $stats['matches'] ?? null );
+						}
 					}
-				}
 
-				if ( $count && ! $this->dry_run ) {
-					$stats_outdated = true;
-				}
+					if ( $this->verbose && 'table' === $this->format ) {
+						$time = round( microtime( true ) - $this->start_time, 3 );
+						WP_CLI::log( sprintf( '%d rows affected using %s (in %ss).', $count, $type, $time ) );
+					}
 
-				if ( $this->report && ( $count || ! $this->report_changed_only ) ) {
-					$report[] = array( $table, $col, (string) $count, $type );
-				}
+					if ( $count && ! $this->dry_run ) {
+						$stats_outdated = true;
+					}
 
-				$total += $count;
+					if ( $this->report && ( $count || ! $this->report_changed_only ) ) {
+						$report[] = array( $table, $col, (string) $count, $type );
+					}
+
+					$total += $count;
+				}
+			} finally {
+				self::drop_tables( $key_tables );
 			}
 		}
 
@@ -691,7 +806,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 			'chunk_size' => $chunk_size,
 		);
 
-		$replacer   = new SearchReplacer( $old, $new, $this->recurse_objects, $this->regex, $this->regex_flags, $this->regex_delimiter, false, $this->regex_limit );
+		$replacer   = new SearchReplacer( $old, $new, $this->recurse_objects, $this->regex, $this->regex_flags, $this->regex_delimiter, false, $this->regex_limit, $this->callback );
 		$col_counts = array_fill_keys( $all_columns, 0 );
 		if ( $this->verbose && 'table' === $this->format ) {
 			$this->start_time = microtime( true );
@@ -703,13 +818,21 @@ class Search_Replace_Command extends WP_CLI_Command {
 			$row_fields = array();
 			foreach ( $all_columns as $col ) {
 				$value = $row->$col;
-				if ( $value
+				if ( null !== $value && '' !== $value
 					&& ! in_array( $col, $primary_keys, true )
 					&& ! in_array( $col, $this->skip_columns, true )
 					&& ! in_array( $table . '.' . $col, $this->skip_columns, true )
 					&& ( empty( $this->include_columns ) || in_array( $col, $this->include_columns, true ) || in_array( $table . '.' . $col, $this->include_columns, true ) )
 				) {
-					$new_value = $replacer->run( $value );
+					$new_value = $replacer->run(
+						$value,
+						false,
+						[
+							'table' => $table,
+							'col'   => $col,
+							'key'   => array_intersect_key( (array) $row, array_flip( $primary_keys ) ),
+						]
+					);
 					if ( $new_value !== $value ) {
 						++$col_counts[ $col ];
 						$value = $new_value;
@@ -748,10 +871,11 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @param string       $table        Table name.
 	 * @param string       $old          Old value to match.
 	 * @param string       $new          New value to replace the old value with.
+	 * @param list<string> $clauses      The WHERE clauses to apply.
 	 * @param int|null     $match_count  Optional precomputed count of matching rows.
 	 * @return int Number of affected rows.
 	 */
-	private function sql_handle_col( $col, $primary_keys, $table, $old, $new, $match_count = null ) {
+	private function sql_handle_col( $col, $primary_keys, $table, $old, $new, $clauses, $match_count = null ) {
 		global $wpdb;
 
 		$table_sql = self::esc_sql_ident( $table );
@@ -762,9 +886,9 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$count = 0;
 		if ( $this->log_handle ) {
-			$count = $this->log_sql_diff( $col, $primary_keys, $table, $old, $new );
+			$count = $this->log_sql_diff( $col, $primary_keys, $table, $old, $new, $clauses );
 			if ( $has_json ) {
-				$this->log_sql_diff( $col, $primary_keys, $table, $old_json, $new_json );
+				$this->log_sql_diff( $col, $primary_keys, $table, $old_json, $new_json, $clauses );
 			}
 		}
 
@@ -773,40 +897,52 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$count = $match_count;
 			} elseif ( $has_json ) {
 				// Single query with OR to avoid counting rows that match both forms twice.
-				$sql = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
+				$where = $clauses ? ' AND ' . implode( ' AND ', $clauses ) : '';
+				$sql   = "SELECT COUNT($col_sql) FROM $table_sql WHERE ( $col_sql"
 					. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' )
 					. " OR $col_sql"
-					. $wpdb->prepare( ' LIKE BINARY %s;', '%' . self::esc_like( $old_json ) . '%' );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+					. $wpdb->prepare( ' LIKE BINARY %s )', '%' . self::esc_like( $old_json ) . '%' )
+					. $where;
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above, the --where clauses are raw SQL by design
 				$count = (int) $wpdb->get_var( $sql );
 			} elseif ( ! $this->log_handle ) {
-				$sql = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
-					. $wpdb->prepare( ' LIKE BINARY %s;', '%' . self::esc_like( $old ) . '%' );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above
+				$where = $clauses ? ' AND ' . implode( ' AND ', $clauses ) : '';
+				$sql   = "SELECT COUNT($col_sql) FROM $table_sql WHERE $col_sql"
+					. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' )
+					. $where;
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above, the --where clauses are raw SQL by design
 				$count = (int) $wpdb->get_var( $sql );
 			}
+			if ( $wpdb->last_error ) {
+				WP_CLI::error( sprintf( "Error counting the matches of column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+			}
 		} else {
+			$where = $clauses ? ' WHERE ' . implode( ' AND ', $clauses ) : '';
 			if ( $has_json ) {
 				// Single nested REPLACE handles both plain and JSON-encoded forms in one pass.
 				$sql = "UPDATE $table_sql SET $col_sql = REPLACE(REPLACE($col_sql"
-					. $wpdb->prepare( ', %s, %s), %s, %s);', $old, $new, $old_json, $new_json );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+					. $wpdb->prepare( ', %s, %s), %s, %s)', $old, $new, $old_json, $new_json )
+					. $where;
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above, the --where clauses are raw SQL by design
 				$count = (int) $wpdb->query( $sql );
 			} else {
 				$sql = "UPDATE $table_sql SET $col_sql = REPLACE($col_sql"
-					. $wpdb->prepare( ', %s, %s);', $old, $new );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+					. $wpdb->prepare( ', %s, %s)', $old, $new )
+					. $where;
+				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above, the --where clauses are raw SQL by design
 				$count = (int) $wpdb->query( $sql );
 			}
 			if ( $wpdb->last_error ) {
+				$errno = ( isset( $wpdb->dbh ) && $wpdb->dbh instanceof \mysqli ) ? $wpdb->dbh->errno : 0;
+				// MySQL error 1093: a single-column --where subquery referencing the target table
+				// passes SELECT and --dry-run, then fails the live UPDATE.
+				if ( $clauses && 1093 === $errno ) {
+					WP_CLI::error( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+				}
 				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
 			}
 		}
 
-		if ( $this->verbose && 'table' === $this->format ) {
-			$time = round( microtime( true ) - $this->start_time, 3 );
-			WP_CLI::log( sprintf( '%d rows affected using SQL (in %ss).', $count, $time ) );
-		}
 		return $count;
 	}
 
@@ -816,28 +952,28 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @param string       $table                 Table name.
 	 * @param string       $old                   Old value to match.
 	 * @param string       $new                   New value to replace the old value with.
+	 * @param list<string> $additional_where      The additional WHERE clauses to apply.
 	 * @param list<string> $enum_set_primary_keys Primary key column names of type ENUM or SET.
+	 * @param bool         $capture_where_keys    Whether to capture --where keys before updating if results span multiple pages.
+	 * @param list<string> $key_tables            Temporary key tables owned by the caller for cleanup, by reference.
 	 * @return int Number of affected rows.
 	 */
-	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $enum_set_primary_keys = array() ) {
+	private function php_handle_col( $col, $primary_keys, $table, $old, $new, $additional_where, $enum_set_primary_keys = array(), $capture_where_keys = false, &$key_tables = array() ) {
 		global $wpdb;
 
 		$count    = 0;
-		$replacer = new SearchReplacer( $old, $new, $this->recurse_objects, $this->regex, $this->regex_flags, $this->regex_delimiter, null !== $this->log_handle, $this->regex_limit );
+		$replacer = new SearchReplacer( $old, $new, $this->recurse_objects, $this->regex, $this->regex_flags, $this->regex_delimiter, null !== $this->log_handle, $this->regex_limit, $this->callback );
 
 		$table_sql = self::esc_sql_ident( $table );
 		$col_sql   = self::esc_sql_ident( $col );
 
-		$base_key_condition = '';
-		$where_key          = '';
+		$base_key_condition = $additional_where;
+
 		if ( ! $this->regex ) {
-			$old_json           = self::json_encode_strip_quotes( $old );
-			$base_key_condition = "$col_sql" . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
-			if ( $old_json !== $old ) {
-				$base_key_condition = "( $base_key_condition OR $col_sql" . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old_json ) . '%' ) . ' )';
-			}
-			$where_key = "WHERE $base_key_condition";
+			$base_key_condition[] = self::get_match_condition( $col, $old );
 		}
+
+		$where_key = $base_key_condition ? 'WHERE ' . implode( ' AND ', $base_key_condition ) : '';
 
 		// Use CONCAT() for ENUM/SET primary keys so ORDER BY and cursor comparisons
 		// both use string order rather than mixing declaration-index order with string comparison.
@@ -859,15 +995,50 @@ class Search_Replace_Command extends WP_CLI_Command {
 		$inline_max_bytes      = 16384; // 16 KiB inline fetch threshold to avoid N+1 SELECT queries while bounding memory.
 		$tx_max_row_bytes      = 262144; // 256 KiB single-row cap for batched transaction writes.
 		$tx_max_batch_bytes    = 2097152; // 2 MiB cumulative writeset cap per transaction batch.
-		$can_use_tx            = ! $this->dry_run && self::can_start_transaction();
-		$pk_count              = count( $primary_keys );
-		$inline_select_cols    = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
+		// Do not run arbitrary callback code inside an internal batch transaction.
+		$can_use_tx         = ! $this->dry_run && false === $this->callback && self::can_start_transaction();
+		$pk_count           = count( $primary_keys );
+		$inline_select_cols = "{$primary_keys_sql}, CASE WHEN LENGTH({$col_sql}) <= {$inline_max_bytes} THEN {$col_sql} ELSE NULL END, LENGTH({$col_sql})";
 
-		// 2 errors:
-		// - WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
-		// - WordPress.CodeAnalysis.AssignmentInCondition -- no reason to do copy-paste for a single valid assignment in while
-		// phpcs:ignore
-		while ( $rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$limit}", ARRAY_N ) ) {
+		$is_last_page = false;
+
+		while ( true ) {
+			$fetch_limit      = $capture_where_keys ? $limit + 1 : $limit;
+			$wpdb->last_error = '';
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
+			$rows = $wpdb->get_results( "SELECT {$inline_select_cols} FROM {$table_sql} {$where_key} {$order_by_sql} LIMIT {$fetch_limit}", ARRAY_N );
+			if ( ! $rows ) {
+				// An empty page also ends the loop when its query failed: don't report that as success.
+				// @phpstan-ignore if.alwaysFalse (wpdb::get_results() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
+				if ( $wpdb->last_error ) {
+					WP_CLI::error( sprintf( "Error selecting the rows of column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+				}
+				break;
+			}
+
+			// On a live single-column --where run with more than one page, capture
+			// the matching primary keys before modifying any row so writes cannot
+			// change which rows later pages select (for example via a subquery or trigger).
+			if ( $capture_where_keys ) {
+				$capture_where_keys = false;
+				if ( count( $rows ) > $limit ) {
+					list( $page_key_clauses, $page_key_tables ) = $this->create_where_key_tables( $table, $primary_keys, array( $col ), true );
+					if ( isset( $page_key_clauses[ $col ] ) ) {
+						$key_tables         = array_merge( $key_tables, $page_key_tables );
+						$base_key_condition = array( $page_key_clauses[ $col ] );
+						if ( ! $this->regex ) {
+							$base_key_condition[] = self::get_match_condition( $col, $old );
+						}
+						// Re-read page 1 from the captured key table so every page uses the same selection.
+						$where_key = 'WHERE ' . implode( ' AND ', $base_key_condition );
+						continue;
+					}
+					array_pop( $rows );
+				} else {
+					$is_last_page = true;
+				}
+			}
+
 			$in_transaction = false;
 			$tx_thread_id   = 0;
 			$tx_batch       = array();
@@ -904,7 +1075,15 @@ class Search_Replace_Command extends WP_CLI_Command {
 						continue;
 					}
 
-					$value = $replacer->run( $col_value );
+					$value = $replacer->run(
+						$col_value,
+						false,
+						[
+							'table' => $table,
+							'col'   => $col,
+							'key'   => (array) $keys,
+						]
+					);
 
 					if ( $value === $col_value ) {
 						continue;
@@ -917,7 +1096,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 					}
 
 					if ( $this->log_handle ) {
-						$this->log_php_diff( $col, $keys, $table, $old, $new, $replacer->get_log_data() );
+						$this->log_php_diff( $col, $keys, $table, $old, $new, $replacer->get_log_data(), $replacer->get_log_new_data() );
 						$replacer->clear_log_data();
 					}
 
@@ -1016,7 +1195,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 				throw $e;
 			}
 
-			if ( count( $rows ) < $limit ) {
+			if ( $is_last_page || count( $rows ) < $limit ) {
 				break;
 			}
 
@@ -1054,18 +1233,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$next_key_conditions[] = '( ' . implode( ' AND ', $next_key_subconditions ) . ' )';
 			}
 
-			$where_key_conditions = array();
-			if ( $base_key_condition ) {
-				$where_key_conditions[] = $base_key_condition;
-			}
+			$where_key_conditions   = $base_key_condition;
 			$where_key_conditions[] = '( ' . implode( ' OR ', $next_key_conditions ) . ' )';
 
 			$where_key = 'WHERE ' . implode( ' AND ', $where_key_conditions );
-		}
-
-		if ( $this->verbose && 'table' === $this->format ) {
-			$time = round( microtime( true ) - $this->start_time, 3 );
-			WP_CLI::log( sprintf( '%d rows affected using PHP (in %ss).', $count, $time ) );
 		}
 
 		return $count;
@@ -1182,11 +1353,19 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @return bool
 	 */
 	private function is_column_searched( $table, $col ) {
-		if ( ! empty( $this->include_columns ) && ! in_array( $col, $this->include_columns, true ) && ! in_array( $table . '.' . $col, $this->include_columns, true ) ) {
+		if ( in_array( $col, $this->skip_columns, true ) || in_array( $table . '.' . $col, $this->skip_columns, true ) ) {
 			return false;
 		}
 
-		return ! in_array( $col, $this->skip_columns, true ) && ! in_array( $table . '.' . $col, $this->skip_columns, true );
+		$included = empty( $this->include_columns ) || in_array( $col, $this->include_columns, true ) || in_array( $table . '.' . $col, $this->include_columns, true );
+
+		// A --where specification that names columns restricts this table to those columns,
+		// intersected with --include-columns when given.
+		if ( isset( $this->where[ $table ] ) && ! isset( $this->where[ $table ]['*'] ) ) {
+			return $included && isset( $this->where[ $table ][ $col ] );
+		}
+
+		return $included;
 	}
 
 	/**
@@ -1207,15 +1386,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 			return array();
 		}
 
-		$old_json = self::json_encode_strip_quotes( $old );
-		$selects  = array();
+		$selects = array();
 		foreach ( $columns as $col ) {
-			$col_sql = self::esc_sql_ident( $col );
-			$match   = $col_sql . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
-			if ( $old_json !== $old ) {
-				$match = "( $match OR $col_sql" . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old_json ) . '%' ) . ' )';
-			}
-			$selects[] = "SUM( $match )";
+			$col_sql   = self::esc_sql_ident( $col );
+			$selects[] = 'SUM( ' . self::get_match_condition( $col, $old ) . ' )';
 			$selects[] = "MAX( $col_sql REGEXP '^[aiOs]:[1-9]' )";
 		}
 
@@ -1538,8 +1712,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Checks whether the given table has any database triggers defined.
 	 *
-	 * Verifies that the current DB user has `TRIGGER` or `ALL PRIVILEGES` on `*.*` or the active
-	 * WordPress database before trusting an empty `SHOW TRIGGERS` result; otherwise falls back conservatively to true.
+	 * On SQLite, checks `sqlite_master` and `sqlite_temp_master`. On MySQL/MariaDB, verifies
+	 * that the current DB user has `TRIGGER` or `ALL PRIVILEGES` on `*.*` or the active
+	 * WordPress database before trusting an empty `SHOW TRIGGERS` result. Falls back
+	 * conservatively to true on error or when triggers cannot be inspected.
 	 *
 	 * @param string $table Table name.
 	 * @return bool
@@ -1547,6 +1723,28 @@ class Search_Replace_Command extends WP_CLI_Command {
 	private static function table_has_triggers( $table ) {
 		/** @var \wpdb $wpdb */
 		global $wpdb;
+
+		if ( 'sqlite' === Utils\get_db_type() ) {
+			$prev_suppress    = $wpdb->suppress_errors( true );
+			$wpdb->last_error = '';
+			$triggers         = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT name FROM sqlite_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(%s) UNION ALL SELECT name FROM sqlite_temp_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(%s) LIMIT 1",
+					$table,
+					$table
+				)
+			);
+			$error            = $wpdb->last_error;
+			$wpdb->last_error = '';
+			$wpdb->suppress_errors( $prev_suppress );
+
+			// @phpstan-ignore notIdentical.alwaysFalse (wpdb::get_results() mutates $wpdb->last_error; not marked @phpstan-impure in stubs.)
+			if ( '' !== $error || ! is_array( $triggers ) ) {
+				return true;
+			}
+
+			return ! empty( $triggers );
+		}
 
 		if ( ! isset( $wpdb->dbh ) || ! ( $wpdb->dbh instanceof \mysqli ) ) {
 			return true;
@@ -1691,9 +1889,10 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * @param string       $table        Table being processed.
 	 * @param string       $old          Old value to match.
 	 * @param string       $new          New value to replace the old value with.
+	 * @param list<string> $clauses      The WHERE clauses to apply.
 	 * @return int Count of changed rows.
 	 */
-	private function log_sql_diff( $col, $primary_keys, $table, $old, $new ) {
+	private function log_sql_diff( $col, $primary_keys, $table, $old, $new, $clauses ) {
 		global $wpdb;
 		if ( $primary_keys ) {
 			$esc_primary_keys = implode( ', ', self::esc_sql_ident( $primary_keys ) );
@@ -1704,10 +1903,12 @@ class Search_Replace_Command extends WP_CLI_Command {
 
 		$table_sql = self::esc_sql_ident( $table );
 		$col_sql   = self::esc_sql_ident( $col );
+		$where_sql = $clauses ? ' AND ' . implode( ' AND ', $clauses ) : '';
 		$sql       = "SELECT {$primary_keys_sql}{$col_sql} FROM {$table_sql} WHERE {$col_sql}"
-			. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
+			. $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' )
+			. $where_sql;
 
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, value prepared above, the --where clauses are raw SQL by design
 		$results = $wpdb->get_results( $sql, ARRAY_N );
 
 		if ( empty( $results ) ) {
@@ -1729,15 +1930,32 @@ class Search_Replace_Command extends WP_CLI_Command {
 	/**
 	 * Logs the difference between old matches and new replacements at the end of a PHP (regex) replacement of a database row.
 	 *
-	 * @param string                      $col      Column being processed.
-	 * @param array<string, mixed>|object $keys     Associative array (or object) of primary key names and their values for the row being processed.
-	 * @param string                      $table    Table being processed.
-	 * @param string                      $old      Old value to match.
-	 * @param string                      $new      New value to replace the old value with.
-	 * @param string[]                    $log_data Array of data strings before replacements.
+	 * @param string                      $col          Column being processed.
+	 * @param array<string, mixed>|object $keys         Associative array (or object) of primary key names and their values for the row being processed.
+	 * @param string                      $table        Table being processed.
+	 * @param string                      $old          Old value to match.
+	 * @param string                      $new          New value to replace the old value with.
+	 * @param string[]                    $log_data     Array of data strings before replacements.
+	 * @param string[]                    $log_new_data Array of the same data strings after replacements.
 	 * @return void
 	 */
-	private function log_php_diff( $col, $keys, $table, $old, $new, $log_data ) {
+	private function log_php_diff( $col, $keys, $table, $old, $new, $log_data, $log_new_data = array() ) {
+		if ( false !== $this->callback ) {
+			// The callback may return anything, so log what it actually returned
+			// instead of simulating an ordinary replacement (and never call it again).
+			$old_bits = array();
+			$new_bits = array();
+			foreach ( $log_data as $i => $data ) {
+				if ( isset( $log_new_data[ $i ] ) ) {
+					list( $old_bits[], $new_bits[] ) = $this->log_changed_bits( $data, $log_new_data[ $i ] );
+				}
+			}
+			if ( $old_bits ) {
+				$this->log_write( $col, $keys, $table, $old_bits, $new_bits );
+			}
+			return;
+		}
+
 		if ( $this->regex ) {
 			$search_regex = $this->regex_delimiter . $old . $this->regex_delimiter . $this->regex_flags;
 		} else {
@@ -1862,6 +2080,60 @@ class Search_Replace_Command extends WP_CLI_Command {
 	}
 
 	/**
+	 * Returns the log strings of the part that differs between two data strings, with context.
+	 *
+	 * Used for callback replacements, whose result cannot be derived from the matches.
+	 *
+	 * @param string $old_data Data before the replacement.
+	 * @param string $new_data Data after the replacement.
+	 * @return string[] Two element array containing the old and the new log string.
+	 */
+	private function log_changed_bits( $old_data, $new_data ) {
+		$encoding = $this->log_encoding;
+		if ( ! $encoding && ( $this->log_before_context || $this->log_after_context ) && function_exists( 'mb_detect_encoding' ) ) {
+			$encoding = mb_detect_encoding( $old_data, null, true /*strict*/ );
+		}
+
+		$old_len = strlen( $old_data );
+		$new_len = strlen( $new_data );
+		$max     = min( $old_len, $new_len );
+
+		$prefix = 0;
+		while ( $prefix < $max && $old_data[ $prefix ] === $new_data[ $prefix ] ) {
+			++$prefix;
+		}
+		$suffix = 0;
+		while ( $suffix < $max - $prefix && $old_data[ $old_len - 1 - $suffix ] === $new_data[ $new_len - 1 - $suffix ] ) {
+			++$suffix;
+		}
+
+		// Do not cut a UTF-8 multibyte character in two.
+		$is_continuation = static function ( $str, $pos ) {
+			return $pos < strlen( $str ) && 0x80 === ( ord( $str[ $pos ] ) & 0xC0 );
+		};
+		while ( $prefix > 0 && ( $is_continuation( $old_data, $prefix ) || $is_continuation( $new_data, $prefix ) ) ) {
+			--$prefix;
+		}
+		while ( $suffix > 0 && ( $is_continuation( $old_data, $old_len - $suffix ) || $is_continuation( $new_data, $new_len - $suffix ) ) ) {
+			--$suffix;
+		}
+
+		$before = '';
+		$after  = '';
+		if ( $this->log_before_context && $prefix ) {
+			$before = safe_substr( substr( $old_data, 0, $prefix ), -$this->log_before_context, null /*length*/, false /*is_width*/, $encoding );
+		}
+		if ( $this->log_after_context && $suffix ) {
+			$after = safe_substr( substr( $old_data, $old_len - $suffix ), 0, $this->log_after_context, false /*is_width*/, $encoding );
+		}
+
+		$old_log = $this->log_colors['log_old'][0] . substr( $old_data, $prefix, $old_len - $prefix - $suffix ) . $this->log_colors['log_old'][1];
+		$new_log = $this->log_colors['log_new'][0] . substr( $new_data, $prefix, $new_len - $prefix - $suffix ) . $this->log_colors['log_new'][1];
+
+		return array( $before . $old_log . $after, $before . $new_log . $after );
+	}
+
+	/**
 	 * Outputs the log strings.
 	 *
 	 * @param string                                  $col      Column being processed.
@@ -1890,5 +2162,412 @@ class Search_Replace_Command extends WP_CLI_Command {
 		}
 
 		fwrite( $this->log_handle, "{$table_column_id_log}\n{$old_log}\n{$new_log}\n" );
+	}
+
+	/**
+	 * Develops the WHERE specifications from a string.
+	 *
+	 * @param string|null $str_specs The string of WHERE specifications.
+	 * @return array<string, array<string, list<string>>> The WHERE specifications as an array.
+	 */
+	private function develop_where_specs( $str_specs ) {
+		global $wpdb;
+
+		if ( null === $str_specs ) {
+			return [];
+		}
+
+		$specs = self::split_where_specs( (string) $str_specs );
+		if ( ! $specs ) {
+			WP_CLI::error( 'Invalid --where specification: no condition given. Expected format: <table>[,table]:[column,...]:<SQL-condition>.' );
+		}
+
+		$registered_tables = $wpdb->tables( 'all', true );
+		$clauses           = [];
+		foreach ( $specs as $spec ) {
+			$parts = array_map( 'trim', explode( ':', $spec, 3 ) );
+			if ( count( $parts ) < 3 ) {
+				WP_CLI::error( "Invalid --where specification '{$spec}'. Expected format: <table>[,table]:[column,...]:<SQL-condition>." );
+			}
+			list( $tables, $cols, $conditions ) = $parts;
+			$is_non_empty                       = static function ( $value ) {
+				return '' !== $value;
+			};
+			$tables                             = array_filter( array_map( 'trim', explode( ',', $tables ) ), $is_non_empty );
+			$cols                               = array_filter( array_map( 'trim', explode( ',', $cols ) ), $is_non_empty ) ?: [ '*' ];
+			if ( ! $tables ) {
+				WP_CLI::error( "Invalid --where specification '{$spec}': no table given." );
+			}
+			if ( '' === $conditions ) {
+				WP_CLI::error( "Invalid --where specification '{$spec}': no condition given." );
+			}
+			foreach ( $tables as $table ) {
+				$resolved_table = $registered_tables[ $table ] ?? $table;
+				foreach ( $cols as $col ) {
+					$clauses[ $resolved_table ][ $col ][] = $conditions;
+				}
+			}
+		}
+
+		return $clauses;
+	}
+
+	/**
+	 * Splits the --where option into its specifications, on the semicolons outside quoted SQL literals.
+	 *
+	 * Inside quotes, a backslash escapes the next character, and a doubled quote character
+	 * closes and reopens the literal, so neither ends it.
+	 *
+	 * @param string $str_specs The --where option value.
+	 * @return string[] The non-empty specifications.
+	 */
+	private static function split_where_specs( $str_specs ) {
+		$specs   = [];
+		$current = '';
+		$quote   = null;
+		$length  = strlen( $str_specs );
+		for ( $i = 0; $i < $length; $i++ ) {
+			$char = $str_specs[ $i ];
+			if ( null !== $quote ) {
+				if ( '\\' === $char && $i + 1 < $length ) {
+					$current .= $char . $str_specs[ ++$i ];
+					continue;
+				}
+				if ( $char === $quote ) {
+					$quote = null;
+				}
+			} elseif ( "'" === $char || '"' === $char || '`' === $char ) {
+				$quote = $char;
+			} elseif ( ';' === $char ) {
+				$specs[] = $current;
+				$current = '';
+				continue;
+			}
+			$current .= $char;
+		}
+
+		if ( null !== $quote ) {
+			WP_CLI::error( "Invalid --where specification '{$current}': unterminated {$quote} quote." );
+		}
+		$specs[] = $current;
+
+		return array_values(
+			array_filter(
+				array_map( 'trim', $specs ),
+				static function ( $spec ) {
+					return '' !== $spec;
+				}
+			)
+		);
+	}
+
+	/**
+	 * Gets the clause that excludes revisions for a posts or postmeta table, with --no-revisions.
+	 *
+	 * Matches the posts and postmeta tables of every site, so that --network works too.
+	 *
+	 * @param string $table The table name.
+	 * @return string|null The clause, or null if no revisions are excluded from the table.
+	 */
+	private function get_revision_clause( $table ) {
+		global $wpdb;
+
+		if ( ! $this->exclude_revisions || ! preg_match( '/^(' . preg_quote( $wpdb->base_prefix, '/' ) . '(?:[0-9]+_)?)(posts|postmeta)$/', $table, $matches ) ) {
+			return null;
+		}
+
+		$not_revision = self::esc_sql_ident( 'post_type' ) . ' <> ' . self::esc_sql_value( 'revision' );
+
+		if ( 'posts' === $matches[2] ) {
+			return $not_revision;
+		}
+
+		$revision_ids = 'SELECT ' . self::esc_sql_ident( 'ID' ) . ' FROM ' . self::esc_sql_ident( $matches[1] . 'posts' ) . ' WHERE ' . self::esc_sql_ident( 'post_type' ) . ' = ' . self::esc_sql_value( 'revision' );
+
+		return self::esc_sql_ident( 'post_id' ) . " NOT IN ( $revision_ids )";
+	}
+
+	/**
+	 * Whether rows of a table are restricted by --where or --no-revisions.
+	 *
+	 * @param string $table The table name.
+	 * @return bool
+	 */
+	private function table_has_clauses( $table ) {
+		return ! empty( $this->where[ $table ] ) || null !== $this->get_revision_clause( $table );
+	}
+
+	/**
+	 * Gets the SQL condition that a column contains the search string, plain or JSON-encoded.
+	 *
+	 * @param string $col The column name.
+	 * @param string $old The search string.
+	 * @return string The condition.
+	 */
+	private static function get_match_condition( $col, $old ) {
+		global $wpdb;
+
+		$col_sql   = self::esc_sql_ident( $col );
+		$old_json  = self::json_encode_strip_quotes( $old );
+		$condition = $col_sql . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old ) . '%' );
+		if ( $old_json !== $old ) {
+			$condition = "( $condition OR $col_sql" . $wpdb->prepare( ' LIKE BINARY %s', '%' . self::esc_like( $old_json ) . '%' ) . ' )';
+		}
+		return $condition;
+	}
+
+	/**
+	 * Selects the rows that the --where conditions match, once per table, before any column is replaced.
+	 *
+	 * Otherwise, replacing a column that a condition refers to would change the rows that the
+	 * columns after it are replaced in, and the live run would differ from the dry run.
+	 *
+	 * The primary keys of the matching rows are copied, database-side and with their exact
+	 * column types, into a temporary table per set of conditions, so that neither the memory
+	 * of the command nor the size of its queries grow with the number of matching rows.
+	 * Each column is then restricted to the keys of its temporary table.
+	 *
+	 * Stops with an error, before any column of the table is replaced, if a temporary table
+	 * cannot be created or populated.
+	 *
+	 * @param string   $table          The table name.
+	 * @param string[] $primary_keys   The primary key columns.
+	 * @param string[] $columns        The columns to replace in.
+	 * @param bool     $for_pagination Whether this captures keys to keep a single-column
+	 *                                 PHP selection stable across pages.
+	 * @return array{0: array<string, string>, 1: list<string>} The clause restricting each column with
+	 *                                                           --where conditions to the selected rows,
+	 *                                                           and the temporary tables to drop afterwards.
+	 *                                                           Both empty if no temporary table is needed
+	 *                                                           or no --where applies.
+	 */
+	private function create_where_key_tables( $table, $primary_keys, $columns, $for_pagination = false ) {
+		global $wpdb;
+
+		// For a single column, SQL updates run in one statement and PHP updates only
+		// capture keys when a live run may span multiple pages ($for_pagination).
+		if ( empty( $this->where[ $table ] ) || ( ! $for_pagination && count( $columns ) < 2 ) ) {
+			return array( array(), array() );
+		}
+
+		// Columns with the same conditions share the same rows.
+		$groups = array();
+		foreach ( $columns as $col ) {
+			$clauses = $this->get_clauses( $table, $col );
+			if ( $clauses ) {
+				$groups[ implode( ' AND ', $clauses ) ][] = $col;
+			}
+		}
+		if ( ! $groups ) {
+			return array( array(), array() );
+		}
+
+		// For single-column pagination, keep the documented workaround working on SQLite
+		// and without CREATE TEMPORARY TABLES when the --where clauses contain no subquery
+		// and no --callback is set (and, on SQLite, the table has no triggers, since SQLite
+		// triggers can update other rows of the same table; MySQL/MariaDB forbids that with
+		// error 1442, and table_has_triggers() returns true for restricted accounts lacking
+		// the TRIGGER privilege). On MySQL/MariaDB with CREATE TEMPORARY TABLES, keys are
+		// still captured unconditionally so triggers and stored functions stay safe too.
+		$required = ! $for_pagination || false !== $this->callback;
+		if ( ! $required ) {
+			foreach ( $columns as $col ) {
+				$raw_clauses = array_merge(
+					$this->where[ $table ][ $col ] ?? [],
+					$this->where[ $table ]['*'] ?? []
+				);
+				foreach ( $raw_clauses as $raw_clause ) {
+					if ( self::has_unquoted_subquery( $raw_clause ) ) {
+						$required = true;
+						break 2;
+					}
+				}
+			}
+		}
+
+		if ( 'sqlite' === Utils\get_db_type() ) {
+			if ( ! $required && ! self::table_has_triggers( $table ) ) {
+				return array( array(), array() );
+			}
+			if ( $for_pagination ) {
+				WP_CLI::error( sprintf( "Preserving the --where row selection across pages for table '%s' is not supported on SQLite.", $table ) );
+			}
+			WP_CLI::error( sprintf( "Replacing several columns of table '%s' with --where is not supported on SQLite. Replace one column per run instead, e.g. with --include-columns.", $table ) );
+		}
+
+		$keys_sql    = implode( ', ', self::esc_sql_ident( $primary_keys ) );
+		$row_key_sql = 1 === count( $primary_keys ) ? $keys_sql : "( $keys_sql )";
+		$table_sql   = self::esc_sql_ident( $table );
+		$suffix      = substr( md5( uniqid( '', true ) ), 0, 8 );
+
+		// The temporary table holds the full key values, but its primary key must index the same
+		// prefixes as the table's own, as a TEXT or BLOB column can only be indexed by a prefix.
+		$key_prefixes = array();
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
+		foreach ( (array) $wpdb->get_results( "SHOW INDEX FROM $table_sql WHERE Key_name = 'PRIMARY'", ARRAY_A ) as $index_col ) {
+			if ( isset( $index_col['Column_name'], $index_col['Sub_part'] ) && (int) $index_col['Sub_part'] > 0 ) {
+				$key_prefixes[ $index_col['Column_name'] ] = (int) $index_col['Sub_part'];
+			}
+		}
+		$key_index_sql = implode(
+			', ',
+			array_map(
+				static function ( $key ) use ( $key_prefixes ) {
+					return self::esc_sql_ident( $key ) . ( isset( $key_prefixes[ $key ] ) ? "({$key_prefixes[ $key ]})" : '' );
+				},
+				$primary_keys
+			)
+		);
+
+		$key_clauses = array();
+		$key_tables  = array();
+		foreach ( array_keys( $groups ) as $index => $condition ) {
+			$key_table     = "wp_cli_search_replace_rows_{$suffix}_{$index}";
+			$key_table_sql = self::esc_sql_ident( $key_table );
+
+			$suppress_errors = $wpdb->suppress_errors();
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident, the --where clauses are raw SQL by design
+			$wpdb->query( "CREATE TEMPORARY TABLE $key_table_sql ( PRIMARY KEY ( $key_index_sql ) ) SELECT $keys_sql FROM $table_sql WHERE $condition" );
+			$error = $wpdb->last_error;
+			$wpdb->suppress_errors( $suppress_errors );
+			if ( $error ) {
+				if ( false !== stripos( $error, 'denied' ) ) {
+					if ( ! $required ) {
+						self::drop_tables( $key_tables );
+						return array( array(), array() );
+					}
+					self::drop_tables( array_merge( $key_tables, array( $key_table ) ) );
+					if ( $for_pagination ) {
+						WP_CLI::error( sprintf( "Could not create a temporary table to hold the rows of table '%s' that --where matches: %s Preserving the --where row selection across pages needs the CREATE TEMPORARY TABLES privilege.", $table, $error ) );
+					}
+					WP_CLI::error( sprintf( "Could not create a temporary table to hold the rows of table '%s' that --where matches: %s Replacing several columns of a table with --where needs the CREATE TEMPORARY TABLES privilege; without it, replace one column per run, e.g. with --include-columns.", $table, $error ) );
+				}
+				self::drop_tables( array_merge( $key_tables, array( $key_table ) ) );
+				WP_CLI::error( sprintf( "Could not select the rows of table '%s' that --where matches: %s", $table, $error ) );
+			}
+			$key_tables[] = $key_table;
+
+			foreach ( $groups[ $condition ] as $col ) {
+				$key_clauses[ $col ] = "( $row_key_sql IN ( SELECT $keys_sql FROM $key_table_sql ) )";
+			}
+		}
+
+		return array( $key_clauses, $key_tables );
+	}
+
+	/**
+	 * Checks whether a SQL condition contains a SELECT keyword outside quoted literals
+	 * and ordinary SQL comments.
+	 *
+	 * Executable MySQL and MariaDB conditional comments (starting with `/*!` or `/*M!`)
+	 * are still scanned.
+	 *
+	 * @param string $sql The SQL condition.
+	 * @return bool Whether an unquoted, uncommented SELECT keyword is present.
+	 */
+	private static function has_unquoted_subquery( $sql ) {
+		$unquoted = '';
+		$quote    = null;
+		$length   = strlen( $sql );
+		for ( $i = 0; $i < $length; $i++ ) {
+			$char = $sql[ $i ];
+			if ( null !== $quote ) {
+				if ( '\\' === $char && '`' !== $quote && $i + 1 < $length ) {
+					++$i;
+					continue;
+				}
+				if ( $char === $quote ) {
+					$quote = null;
+				}
+				continue;
+			}
+			if ( "'" === $char || '"' === $char || '`' === $char ) {
+				$quote     = $char;
+				$unquoted .= ' ';
+				continue;
+			}
+			if ( '/' === $char && $i + 1 < $length && '*' === $sql[ $i + 1 ] ) {
+				// Keep scanning executable MySQL (/*!) and MariaDB (/*M!) comments,
+				// skipping leading version digits so e.g. /*!50000SELECT still matches.
+				$is_mysql_exec   = $i + 2 < $length && '!' === $sql[ $i + 2 ];
+				$is_mariadb_exec = $i + 3 < $length && 'M' === $sql[ $i + 2 ] && '!' === $sql[ $i + 3 ];
+				if ( $is_mysql_exec || $is_mariadb_exec ) {
+					$offset = $i + ( $is_mariadb_exec ? 4 : 3 );
+					if ( $offset < $length ) {
+						$offset += strspn( $sql, '0123456789', $offset );
+					}
+					$i         = $offset - 1;
+					$unquoted .= ' ';
+					continue;
+				}
+				$end       = strpos( $sql, '*/', $i + 2 );
+				$i         = false === $end ? $length : $end + 1;
+				$unquoted .= ' ';
+				continue;
+			}
+			if (
+				'#' === $char
+				|| (
+					'-' === $char
+					&& $i + 1 < $length
+					&& '-' === $sql[ $i + 1 ]
+					&& ( $i + 2 === $length || ord( $sql[ $i + 2 ] ) <= 0x20 )
+				)
+			) {
+				$i        += strcspn( $sql, "\r\n", $i );
+				$unquoted .= ' ';
+				continue;
+			}
+			$unquoted .= $char;
+		}
+
+		return 1 === preg_match( '/\bSELECT\b/i', $unquoted );
+	}
+
+	/**
+	 * Drops temporary tables.
+	 *
+	 * @param string[] $tables The temporary table names.
+	 * @return void
+	 */
+	private static function drop_tables( $tables ) {
+		global $wpdb;
+
+		foreach ( $tables as $table ) {
+			$table_sql = self::esc_sql_ident( $table );
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- escaped through self::esc_sql_ident
+			$wpdb->query( "DROP TEMPORARY TABLE IF EXISTS $table_sql" );
+		}
+	}
+
+	/**
+	 * Gets the WHERE clauses for a given table and column.
+	 *
+	 * @param string      $table  The table to get the clauses for.
+	 * @param string|null $column The column to get the clauses for.
+	 * @return list<string> The WHERE clauses.
+	 */
+	private function get_clauses( $table, $column = null ) {
+		$clauses = array_filter(
+			array_merge(
+				null !== $column ? ( $this->where[ $table ][ $column ] ?? [] ) : [],
+				$this->where[ $table ]['*'] ?? [],
+				[ (string) $this->get_revision_clause( $table ) ]
+			),
+			static function ( $clause ) {
+				// Keep a condition like '0': only drop the absent or empty ones.
+				return '' !== trim( $clause );
+			}
+		);
+
+		// Parenthesize each clause, so that an OR in one cannot escape the AND with the others.
+		return array_values(
+			array_map(
+				static function ( $clause ) {
+					return '( ' . $clause . ' )';
+				},
+				$clauses
+			)
+		);
 	}
 }

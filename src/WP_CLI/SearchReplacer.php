@@ -63,9 +63,29 @@ class SearchReplacer {
 	private $log_data = [];
 
 	/**
+	 * @var string[]
+	 */
+	private $log_new_data = [];
+
+	/**
 	 * @var int
 	 */
 	private $max_recursion;
+
+	/**
+	 * @var callable|string|false Callback function or method to be invoked during search/replace operations.
+	 * If set to a callable or a string (function name), this will be called for each replacement.
+	 * If false, no callback is used.
+	 */
+	private $callback;
+
+	/**
+	 * Throwable thrown by the callback during the current run(), so it is not
+	 * swallowed as a serialization error while unwinding run_recursively().
+	 *
+	 * @var \Throwable|null
+	 */
+	private $callback_throwable = null;
 
 	/**
 	 * @var array{allowed_classes?: array<string>|bool}
@@ -81,8 +101,9 @@ class SearchReplacer {
 	 * @param string  $regex_delimiter Delimiter for regular expression.
 	 * @param bool    $logging         Whether logging.
 	 * @param integer $regex_limit     The maximum possible replacements for each pattern in each subject string.
+	 * @param callable|string|false $callback The callback function to invoke.
 	 */
-	public function __construct( $from, $to, $recurse_objects = false, $regex = false, $regex_flags = '', $regex_delimiter = '/', $logging = false, $regex_limit = -1 ) {
+	public function __construct( $from, $to, $recurse_objects = false, $regex = false, $regex_flags = '', $regex_delimiter = '/', $logging = false, $regex_limit = -1, $callback = false ) {
 		$this->from            = $from;
 		$this->to              = $to;
 		$this->recurse_objects = $recurse_objects;
@@ -91,6 +112,10 @@ class SearchReplacer {
 		$this->regex_delimiter = $regex_delimiter;
 		$this->regex_limit     = $regex_limit;
 		$this->logging         = $logging;
+		$this->callback        = $callback;
+		if ( $this->regex && $this->callback && (int) $this->regex_limit >= 0 ) {
+			\WP_CLI::error( 'You cannot supply a finite --regex-limit together with --callback.' );
+		}
 		$this->clear_log_data();
 
 		// Compute JSON-encoded versions (stripping outer quotes) for handling raw JSON values in the database.
@@ -118,23 +143,31 @@ class SearchReplacer {
 	 * unserialising any subordinate arrays and performing the replace on those too.
 	 * Ignores any serialized objects unless $recurse_objects is set to true.
 	 *
-	 * @param array<mixed>|string $data       The data to operate on.
-	 * @param bool                $serialised Does the value of $data need to be unserialized?
+	 * @param array<mixed>|string  $data       The data to operate on.
+	 * @param bool                 $serialised Does the value of $data need to be unserialized?
+	 * @param array<string, mixed> $opts       Additional options passed through to the callback,
+	 *                                         like ['table' => $table, 'col' => $col, 'key' => $primary_key_values].
 	 *
 	 * @return mixed The original data with all elements replaced as needed.
 	 */
-	public function run( $data, $serialised = false ) {
-		return $this->run_recursively( $data, $serialised );
+	public function run( $data, $serialised = false, $opts = [] ) {
+		$this->callback_throwable = null;
+		try {
+			return $this->run_recursively( $data, $serialised, 0, [], $opts );
+		} finally {
+			$this->callback_throwable = null;
+		}
 	}
 
 	/**
-	 * @param mixed        $data            The data to operate on.
-	 * @param bool         $serialised      Does the value of $data need to be unserialized?
-	 * @param int          $recursion_level Current recursion depth within the original data.
-	 * @param array<mixed> $visited_data    Data that has been seen in previous recursion iterations.
+	 * @param mixed                $data            The data to operate on.
+	 * @param bool                 $serialised      Does the value of $data need to be unserialized?
+	 * @param int                  $recursion_level Current recursion depth within the original data.
+	 * @param array<mixed>         $visited_data    Data that has been seen in previous recursion iterations.
+	 * @param array<string, mixed> $opts            Options for the callback.
 	 * @return mixed The data with all elements replaced as needed.
 	 */
-	private function run_recursively( $data, $serialised, $recursion_level = 0, $visited_data = array() ) {
+	private function run_recursively( $data, $serialised, $recursion_level = 0, $visited_data = array(), $opts = [] ) {
 
 		// some unseriliased data cannot be re-serialised eg. SimpleXMLElements
 		try {
@@ -181,11 +214,11 @@ class SearchReplacer {
 			}
 
 			if ( false !== $unserialized ) {
-				$data = $this->run_recursively( $unserialized, true, $recursion_level + 1 );
+				$data = $this->run_recursively( $unserialized, true, $recursion_level + 1, $visited_data, $opts );
 			} elseif ( is_array( $data ) ) {
 				$keys = array_keys( $data );
 				foreach ( $keys as $key ) {
-					$data[ $key ] = $this->run_recursively( $data[ $key ], false, $recursion_level + 1, $visited_data );
+					$data[ $key ] = $this->run_recursively( $data[ $key ], false, $recursion_level + 1, $visited_data, $opts );
 				}
 			} elseif ( $this->recurse_objects && is_object( $data ) ) {
 				if ( $data instanceof \__PHP_Incomplete_Class ) {
@@ -201,7 +234,7 @@ class SearchReplacer {
 						$is_array_access = $data instanceof \ArrayAccess;
 						// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 						foreach ( $data as $key => $value ) {
-							$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
+							$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data, $opts );
 							if ( $is_array_access ) {
 								$data[ $key ] = $value;
 							} else {
@@ -209,6 +242,9 @@ class SearchReplacer {
 							}
 						}
 					} catch ( \Error $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
+						if ( $exception === $this->callback_throwable ) {
+							throw $exception;
+						}
 						// This error is thrown when the object that was unserialized cannot be iterated upon.
 						// The most notable reason is an empty `mysqli_result` object which is then considered to be "already closed".
 						// See https://github.com/wp-cli/search-replace-command/pull/192#discussion_r1412310179
@@ -233,9 +269,18 @@ class SearchReplacer {
 					$search_regex .= $this->regex_delimiter;
 					$search_regex .= $this->regex_flags;
 
-					$result = preg_replace( $search_regex, $this->to, $data, $this->regex_limit );
-					$error  = preg_last_error();
-					if ( null === $result || PREG_NO_ERROR !== $error ) {
+					if ( $this->callback ) {
+						// Only call the callback for strings that match, like without --regex.
+						$matched     = preg_match( $search_regex, $data );
+						$error       = preg_last_error();
+						$pcre_failed = false === $matched || PREG_NO_ERROR !== $error;
+						$result      = ( ! $pcre_failed && $matched ) ? $this->invoke_callback( $data, $search_regex, $opts ) : $data;
+					} else {
+						$result      = preg_replace( $search_regex, $this->to, $data, $this->regex_limit );
+						$error       = preg_last_error();
+						$pcre_failed = null === $result || PREG_NO_ERROR !== $error;
+					}
+					if ( $pcre_failed ) {
 						$error_name = $this->preg_error_message( $error );
 						\WP_CLI::warning(
 							sprintf(
@@ -244,24 +289,40 @@ class SearchReplacer {
 								$this->preg_error_description( $error )
 							)
 						);
+						$result = $data;
+					}
+				} elseif ( $this->callback ) {
+					$matched = false !== strpos( $data, $this->from )
+						|| ( $this->from_json !== $this->from && false !== strpos( $data, $this->from_json ) );
+					if ( $matched ) {
+						$result = $this->invoke_callback( $data, null, $opts );
 					} else {
-						$data = $result;
+						// We can skip calling the function here. It must still be set so we don't remove text.
+						$result = $data;
 					}
 				} else {
-					$data = str_replace( $this->from, $this->to, $data );
+					$result = str_replace( $this->from, $this->to, $data );
 					if ( $this->from_json !== $this->from ) {
-						$data = str_replace( $this->from_json, $this->to_json, $data );
+						$result = str_replace( $this->from_json, $this->to_json, $result );
 					}
 				}
+
+				$data = $result;
 				if ( $this->logging && $old_data !== $data ) {
-					$this->log_data[] = $old_data;
+					$this->log_data[]     = $old_data;
+					$this->log_new_data[] = $data;
 				}
 			}
 
 			if ( $serialised ) {
 				return serialize( $data );
 			}
+		} catch ( ExitException $exception ) {
+			throw $exception;
 		} catch ( Exception $exception ) {
+			if ( $exception === $this->callback_throwable ) {
+				throw $exception;
+			}
 			// $data is the unserialized form here, so returning it would drop the serialization
 			// the caller expects. Let the caller keep its original serialized value instead.
 			if ( $serialised && $recursion_level > 0 ) {
@@ -273,6 +334,41 @@ class SearchReplacer {
 	}
 
 	/**
+	 * Invokes the configured callback and validates that it returns a string.
+	 *
+	 * Records any throwable thrown by the callback so that run_recursively()
+	 * lets it propagate instead of treating it as a serialization error.
+	 *
+	 * @param string               $data         The matching string.
+	 * @param string|null          $search_regex The regex pattern, or null without --regex.
+	 * @param array<string, mixed> $opts         Context options passed to the callback.
+	 * @return string The replacement string returned by the callback.
+	 *
+	 * @throws \Throwable When the callback throws.
+	 */
+	private function invoke_callback( $data, $search_regex, $opts ) {
+		/** @var callable $callback */
+		$callback = $this->callback;
+		try {
+			$result = \call_user_func( $callback, $data, $this->to, $search_regex, $opts );
+		} catch ( \Throwable $throwable ) {
+			$this->callback_throwable = $throwable;
+			throw $throwable;
+		}
+
+		if ( false === $result ) {
+			\WP_CLI::error( 'The callback function returned false. Stopping operation.' );
+		} elseif ( is_wp_error( $result ) ) {
+			$message = $result->get_error_message();
+			\WP_CLI::error( 'The callback function threw an error. Stopping operation. ' . $message );
+		} elseif ( ! is_string( $result ) ) {
+			\WP_CLI::error( 'The callback function did not return a string. Stopping operation.' );
+		}
+
+		return $result;
+	}
+
+	/**
 	 * Gets existing data saved for this run when logging.
 	 * @return string[] Array of data strings, prior to replacements.
 	 */
@@ -281,12 +377,22 @@ class SearchReplacer {
 	}
 
 	/**
+	 * Gets the data strings after replacements saved for this run when logging,
+	 * in the same order as get_log_data().
+	 * @return string[] Array of data strings, after replacements.
+	 */
+	public function get_log_new_data() {
+		return $this->log_new_data;
+	}
+
+	/**
 	 * Clears data stored for logging.
 	 *
 	 * @return void
 	 */
 	public function clear_log_data() {
-		$this->log_data = array();
+		$this->log_data     = array();
+		$this->log_new_data = array();
 	}
 
 	/**
