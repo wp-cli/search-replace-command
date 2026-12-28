@@ -2620,48 +2620,89 @@ Feature: Do global search/replace
       "newnewold":"v2"
       """
 
-  # `CaseInsensitiveDictionary` is from Requests 2.0, which was added in 6.2.
-  @require-wp-6.2
-  Scenario: Case-insensitive dictionary offsets are not renamed onto an existing offset with --recurse-keys
+  Scenario: Refuse to rename stdClass property names onto a null-byte name with --recurse-keys
     Given a WP install
-    And a recurse-keys-case-insensitive.php file:
+    And a recurse-keys-null-byte-property.php file:
       """
       <?php
-      WP_CLI::add_hook(
-          'search_replace_unserialize_options',
-          function () {
-              return [ 'allowed_classes' => [ 'WpOrg\Requests\Utility\CaseInsensitiveDictionary' ] ];
-          }
+      $replacer = new \WP_CLI\SearchReplacer( 'old', "\0new", true, false, '', '/', false, -1, true );
+      $data     = (object) array(
+          'old'   => 'old-value',
+          'other' => 'keep',
       );
-      $replacer = new \WP_CLI\SearchReplacer( 'old', 'NEW', true, false, '', '/', false, -1, true );
-      $result   = unserialize(
-          $replacer->run(
-              serialize(
-                  new \WpOrg\Requests\Utility\CaseInsensitiveDictionary(
-                      [
-                          'old' => 'v1',
-                          'new' => 'v2',
-                      ]
-                  )
-              )
-          ),
-          [ 'allowed_classes' => [ 'WpOrg\Requests\Utility\CaseInsensitiveDictionary' ] ]
-      );
-      echo json_encode( $result->getAll() );
+      $result   = unserialize( $replacer->run( serialize( $data ) ) );
+      echo json_encode( $result );
       """
 
-    When I try `wp eval-file recurse-keys-case-insensitive.php`
-    Then STDERR should contain:
+    When I try `wp eval-file recurse-keys-null-byte-property.php`
+    Then the return code should be 0
+    And STDERR should contain:
       """
-      two property names would map onto the same name
+      Skipping key replacement for an object: a property name cannot start with a null byte.
       """
-    And STDOUT should contain:
+    And STDOUT should be:
       """
-      "old":"v1"
+      {"old":"\u0000new-value","other":"keep"}
       """
-    And STDOUT should contain:
+
+  Scenario: Skip key replacement with a warning for non-stdClass objects with --recurse-keys
+    Given a WP install
+    And a recurse-keys-non-stdclass.php file:
       """
-      "new":"v2"
+      <?php
+      class Recurse_Keys_Partial_Iterator implements IteratorAggregate {
+          public $old    = 'old-a';
+          public $new    = 'payload-b';
+          public $nested = array( 'old-key' => 'old-nested' );
+          #[ReturnTypeWillChange]
+          public function getIterator() {
+              return new ArrayIterator(
+                  array(
+                      'old'    => $this->old,
+                      'nested' => $this->nested,
+                  )
+              );
+          }
+      }
+      class Recurse_Keys_StdClass_Subclass extends stdClass {
+      }
+      $allowed = array( 'stdClass', 'ArrayObject', 'Recurse_Keys_Partial_Iterator', 'Recurse_Keys_StdClass_Subclass' );
+      WP_CLI::add_hook(
+          'search_replace_unserialize_options',
+          function () use ( $allowed ) {
+              return array( 'allowed_classes' => $allowed );
+          }
+      );
+      $replacer    = new \WP_CLI\SearchReplacer( 'old', 'new', true, false, '', '/', false, -1, true );
+      $iter        = unserialize( $replacer->run( serialize( new Recurse_Keys_Partial_Iterator() ) ), array( 'allowed_classes' => $allowed ) );
+      $ao          = unserialize( $replacer->run( serialize( new ArrayObject( array( 'old' => 'old-value' ) ) ) ), array( 'allowed_classes' => $allowed ) );
+      $sub_in      = new Recurse_Keys_StdClass_Subclass();
+      $sub_in->old = 'old-sub';
+      $sub         = unserialize( $replacer->run( serialize( $sub_in ) ), array( 'allowed_classes' => $allowed ) );
+      echo json_encode( get_object_vars( $iter ) ), "\n";
+      echo json_encode( $ao->getArrayCopy() ), "\n";
+      echo json_encode( get_object_vars( $sub ) ), "\n";
+      """
+
+    When I try `wp eval-file recurse-keys-non-stdclass.php`
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      Skipping key replacement for an object of class "Recurse_Keys_Partial_Iterator": only arrays and stdClass are supported.
+      """
+    And STDERR should contain:
+      """
+      Skipping key replacement for an object of class "ArrayObject": only arrays and stdClass are supported.
+      """
+    And STDERR should contain:
+      """
+      Skipping key replacement for an object of class "Recurse_Keys_StdClass_Subclass": only arrays and stdClass are supported.
+      """
+    And STDOUT should be:
+      """
+      {"old":"new-a","new":"payload-b","nested":{"new-key":"new-nested"}}
+      {"old":"new-value"}
+      {"old":"new-sub"}
       """
 
   @require-mysql
@@ -2717,59 +2758,6 @@ Feature: Do global search/replace
     And STDOUT should not contain:
       """
       oldtok/key
-      """
-
-  @require-mysql @require-php-8.1
-  Scenario: Keep readonly property names and all values when renaming property names with --recurse-keys
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-readonly.php file:
-      """
-      <?php
-      #[AllowDynamicProperties]
-      class Recurse_Keys_Readonly_Test {
-          public $oldtok_mutable;
-          public readonly string $oldtok_ro;
-          public function __construct( $mutable, $ro ) {
-              $this->oldtok_mutable = $mutable;
-              $this->oldtok_ro      = $ro;
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Readonly_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-readonly.php file:
-      """
-      <?php
-      update_option( 'recurse_keys_readonly_test', array( 'item' => new Recurse_Keys_Readonly_Test( 'keep-mutable', 'keep-ro' ) ), false );
-      """
-    And a check-recurse-keys-readonly.php file:
-      """
-      <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_readonly_test'" );
-      """
-    And I run `wp eval-file setup-recurse-keys-readonly.php`
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
-    Then the return code should be 0
-
-    When I run `wp eval-file check-recurse-keys-readonly.php`
-    Then STDOUT should contain:
-      """
-      s:9:"oldtok_ro";s:7:"keep-ro";
-      """
-    And STDOUT should contain:
-      """
-      s:14:"newtok_mutable";s:12:"keep-mutable";
-      """
-    And STDOUT should not contain:
-      """
-      "oldtok_mutable"
       """
 
   @require-mysql
@@ -2856,403 +2844,6 @@ Feature: Do global search/replace
       """
 
   @require-mysql
-  Scenario: Leave the stored value unchanged when removing a property throws an exception with --recurse-keys
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-throwing-unset.php file:
-      """
-      <?php
-      class Recurse_Keys_Throwing_Unset_Test implements IteratorAggregate {
-          public $items              = array();
-          public static $unset_calls = 0;
-          public function __construct( $items ) {
-              $this->items = $items;
-          }
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              return new ArrayIterator( $this->items );
-          }
-          public function &__get( $key ) {
-              return $this->items[ $key ];
-          }
-          public function __set( $key, $value ) {
-              $this->items[ $key ] = $value;
-          }
-          public function __unset( $key ) {
-              if ( 2 === ++self::$unset_calls ) {
-                  throw new Exception( 'second removal failed' );
-              }
-              unset( $this->items[ $key ] );
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Throwing_Unset_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-throwing-unset.php file:
-      """
-      <?php
-      $object = new Recurse_Keys_Throwing_Unset_Test( array( 'oldtok_a' => 'value-a', 'keep' => 'value-keep', 'oldtok_b' => 'value-b' ) );
-      update_option( 'recurse_keys_throwing_unset_test', array( 'item' => $object ), false );
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_throwing_unset_test'" );
-      """
-    And a check-recurse-keys-throwing-unset.php file:
-      """
-      <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_throwing_unset_test'" );
-      """
-    And I run `wp eval-file setup-recurse-keys-throwing-unset.php`
-    And save STDOUT as {ORIGINAL}
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      the whole value was left unchanged
-      """
-    And STDERR should contain:
-      """
-      second removal failed
-      """
-
-    When I run `wp eval-file check-recurse-keys-throwing-unset.php`
-    Then STDOUT should be:
-      """
-      {ORIGINAL}
-      """
-    And STDOUT should contain:
-      """
-      s:8:"oldtok_a";s:7:"value-a";s:4:"keep";s:10:"value-keep";s:8:"oldtok_b";s:7:"value-b";
-      """
-
-  @require-mysql
-  Scenario: Leave the stored value unchanged when writing an immutable property fails after removing renamed properties with --recurse-keys
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-immutable-property.php file:
-      """
-      <?php
-      class Recurse_Keys_Immutable_Property_Test implements IteratorAggregate {
-          public $items = array();
-          public function __construct( $items ) {
-              $this->items = $items;
-          }
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              return new ArrayIterator( $this->items );
-          }
-          public function &__get( $key ) {
-              return $this->items[ $key ];
-          }
-          public function __set( $key, $value ) {
-              if ( 'keep' === $key ) {
-                  throw new Exception( 'keep is immutable' );
-              }
-              $this->items[ $key ] = $value;
-          }
-          public function __unset( $key ) {
-              if ( 'keep' === $key ) {
-                  throw new Exception( 'keep is immutable' );
-              }
-              unset( $this->items[ $key ] );
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Immutable_Property_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-immutable-property.php file:
-      """
-      <?php
-      $object = new Recurse_Keys_Immutable_Property_Test( array( 'keep' => 'value-keep', 'oldtok_a' => 'value-a', 'oldtok_b' => 'value-b' ) );
-      update_option( 'recurse_keys_immutable_property_test', array( 'item' => $object, 'other' => 'oldtok-other' ), false );
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_immutable_property_test'" );
-      """
-    And a check-recurse-keys-immutable-property.php file:
-      """
-      <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_immutable_property_test'" );
-      """
-    And I run `wp eval-file setup-recurse-keys-immutable-property.php`
-    And save STDOUT as {ORIGINAL}
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      the whole value was left unchanged
-      """
-    And STDERR should contain:
-      """
-      keep is immutable
-      """
-
-    When I run `wp eval-file check-recurse-keys-immutable-property.php`
-    Then STDOUT should be:
-      """
-      {ORIGINAL}
-      """
-    And STDOUT should contain:
-      """
-      s:8:"oldtok_b";s:7:"value-b";
-      """
-
-  @require-mysql
-  Scenario: Leave the stored value unchanged when removing a property throws after removing it with --recurse-keys
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-unset-then-throw.php file:
-      """
-      <?php
-      class Recurse_Keys_Unset_Then_Throw_Test implements IteratorAggregate {
-          public $items = array();
-          public function __construct( $items ) {
-              $this->items = $items;
-          }
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              return new ArrayIterator( $this->items );
-          }
-          public function &__get( $key ) {
-              return $this->items[ $key ];
-          }
-          public function __set( $key, $value ) {
-              $this->items[ $key ] = $value;
-          }
-          public function __unset( $key ) {
-              unset( $this->items[ $key ] );
-              if ( 'oldtok_b' === $key ) {
-                  throw new Exception( 'removed oldtok_b, then failed' );
-              }
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Unset_Then_Throw_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-unset-then-throw.php file:
-      """
-      <?php
-      $object = new Recurse_Keys_Unset_Then_Throw_Test( array( 'oldtok_a' => 'value-a', 'keep' => 'value-keep', 'oldtok_b' => 'value-b' ) );
-      update_option( 'recurse_keys_unset_then_throw_test', array( 'item' => $object, 'other' => 'oldtok-other' ), false );
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_unset_then_throw_test'" );
-      """
-    And a check-recurse-keys-unset-then-throw.php file:
-      """
-      <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_unset_then_throw_test'" );
-      """
-    And I run `wp eval-file setup-recurse-keys-unset-then-throw.php`
-    And save STDOUT as {ORIGINAL}
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      the whole value was left unchanged
-      """
-    And STDERR should contain:
-      """
-      removed oldtok_b, then failed
-      """
-
-    When I run `wp eval-file check-recurse-keys-unset-then-throw.php`
-    Then STDOUT should be:
-      """
-      {ORIGINAL}
-      """
-    And STDOUT should contain:
-      """
-      s:8:"oldtok_b";s:7:"value-b";
-      """
-
-  @require-mysql @require-php-8.1
-  Scenario: Leave nested objects unchanged when a readonly property of their parent cannot be updated with --recurse-keys
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-readonly-parent.php file:
-      """
-      <?php
-      class Recurse_Keys_Readonly_Parent_Test {
-          public $child;
-          public readonly string $label;
-          public function __construct( $label, $child ) {
-              $this->child = $child;
-              $this->label = $label;
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Readonly_Parent_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-readonly-parent.php file:
-      """
-      <?php
-      $child               = new stdClass();
-      $child->oldtok_child = 'value-child';
-      update_option( 'recurse_keys_readonly_parent_test', array( 'item' => new Recurse_Keys_Readonly_Parent_Test( 'oldtok-label', $child ) ), false );
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_readonly_parent_test'" );
-      """
-    And a check-recurse-keys-readonly-parent.php file:
-      """
-      <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_readonly_parent_test'" );
-      """
-    And I run `wp eval-file setup-recurse-keys-readonly-parent.php`
-    And save STDOUT as {ORIGINAL}
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      Cannot modify readonly property
-      """
-
-    When I run `wp eval-file check-recurse-keys-readonly-parent.php`
-    Then STDOUT should be:
-      """
-      {ORIGINAL}
-      """
-    And STDOUT should contain:
-      """
-      s:12:"oldtok_child";s:11:"value-child";
-      """
-
-  @require-mysql
-  Scenario: Do not log a value that is left unchanged after a failed key replacement with --recurse-keys --log
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-failing-log.php file:
-      """
-      <?php
-      class Recurse_Keys_Failing_Log_Test implements IteratorAggregate {
-          public $items = array();
-          public function __construct( $items ) {
-              $this->items = $items;
-          }
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              return new ArrayIterator( $this->items );
-          }
-          public function &__get( $key ) {
-              return $this->items[ $key ];
-          }
-          public function __set( $key, $value ) {
-              $this->items[ $key ] = $value;
-          }
-          public function __unset( $key ) {
-              throw new Exception( 'removal failed' );
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Failing_Log_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-failing-log.php file:
-      """
-      <?php
-      $object = new Recurse_Keys_Failing_Log_Test( array( 'oldtok_a' => 'oldtok-discarded-value' ) );
-      update_option( 'recurse_keys_failing_log_a', array( 'item' => $object, 'other' => 'oldtok-discarded-sibling' ), false );
-      update_option( 'recurse_keys_failing_log_b', array( 'other' => 'oldtok/next-row' ), false );
-      """
-    And I run `wp eval-file setup-recurse-keys-failing-log.php`
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys --log`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      the whole value was left unchanged
-      """
-    And STDOUT should contain:
-      """
-      < oldtok/next-row
-      """
-    And STDOUT should not contain:
-      """
-      oldtok-discarded
-      """
-    And STDOUT should not contain:
-      """
-      oldtok_a
-      """
-    And STDOUT should contain:
-      """
-      Success: Made 1 replacement.
-      """
-
-  @require-mysql
-  Scenario: Leave the stored value unchanged when enumerating object properties throws with --recurse-keys
-    Given a WP install
-    And a wp-content/mu-plugins/recurse-keys-throwing-iterator.php file:
-      """
-      <?php
-      class Recurse_Keys_Throwing_Iterator_Test implements IteratorAggregate {
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              throw new Exception( 'iteration failed' );
-          }
-      }
-      if ( class_exists( 'WP_CLI' ) ) {
-          WP_CLI::add_hook(
-              'search_replace_unserialize_options',
-              function () {
-                  return [ 'allowed_classes' => [ 'stdClass', 'Recurse_Keys_Throwing_Iterator_Test' ] ];
-              }
-          );
-      }
-      """
-    And a setup-recurse-keys-throwing-iterator.php file:
-      """
-      <?php
-      update_option( 'recurse_keys_throwing_iterator_test', array( 'oldtok_sibling' => 'oldtok-value', 'item' => new Recurse_Keys_Throwing_Iterator_Test() ), false );
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_throwing_iterator_test'" );
-      """
-    And a check-recurse-keys-throwing-iterator.php file:
-      """
-      <?php
-      echo $GLOBALS['wpdb']->get_var( "SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name = 'recurse_keys_throwing_iterator_test'" );
-      """
-    And I run `wp eval-file setup-recurse-keys-throwing-iterator.php`
-    And save STDOUT as {ORIGINAL}
-
-    When I try `wp search-replace 'oldtok' 'newtok' wp_options --include-columns=option_value --recurse-keys`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      the whole value was left unchanged
-      """
-    And STDERR should contain:
-      """
-      iteration failed
-      """
-
-    When I run `wp eval-file check-recurse-keys-throwing-iterator.php`
-    Then STDOUT should be:
-      """
-      {ORIGINAL}
-      """
-
-  @require-mysql
   Scenario: Serialized string keys keep valid lengths and skip disallowed classes with --recurse-keys
     Given a WP install
     And a setup-recurse-keys-serialized-key.php file:
@@ -3293,104 +2884,6 @@ Feature: Do global search/replace
       a:1:{i:0;s:12:"newlongertok";}
       a:1:{s:12:"newlongertok";s:12:"newlongertok";}
       O:23:"Recurse_Keys_Disallowed":1:{s:1:"x";s:6:"oldtok";}
-      """
-
-  Scenario: Subclasses of known ArrayAccess containers keep their original offsets with --recurse-keys
-    Given a WP install
-    And a recurse-keys-arrayobject-subclass.php file:
-      """
-      <?php
-      class Recurse_Keys_Lowercase_ArrayObject extends ArrayObject {
-          #[ReturnTypeWillChange]
-          public function offsetExists( $key ) {
-              return parent::offsetExists( is_string( $key ) ? strtolower( $key ) : $key );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetGet( $key ) {
-              return parent::offsetGet( is_string( $key ) ? strtolower( $key ) : $key );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetSet( $key, $value ) {
-              parent::offsetSet( is_string( $key ) ? strtolower( $key ) : $key, $value );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
-              parent::offsetUnset( is_string( $key ) ? strtolower( $key ) : $key );
-          }
-      }
-      class Recurse_Keys_Dropping_ArrayObject extends ArrayObject {
-          #[ReturnTypeWillChange]
-          public function offsetSet( $key, $value ) {
-              if ( 'NEW' === $key ) {
-                  return;
-              }
-              parent::offsetSet( $key, $value );
-          }
-      }
-      $allowed = array( 'ArrayObject', 'Recurse_Keys_Lowercase_ArrayObject', 'Recurse_Keys_Dropping_ArrayObject' );
-      WP_CLI::add_hook(
-          'search_replace_unserialize_options',
-          function () use ( $allowed ) {
-              return array( 'allowed_classes' => $allowed );
-          }
-      );
-      $replacer = new \WP_CLI\SearchReplacer( 'old', 'NEW', true, false, '', '/', false, -1, true );
-      $exact    = unserialize( $replacer->run( serialize( new ArrayObject( array( 'old' => 'v1' ) ) ) ), array( 'allowed_classes' => $allowed ) );
-      $lower    = unserialize( $replacer->run( serialize( new Recurse_Keys_Lowercase_ArrayObject( array( 'old' => 'v1', 'new' => 'v2', 'other' => 'old-val' ) ) ) ), array( 'allowed_classes' => $allowed ) );
-      $dropping = unserialize( $replacer->run( serialize( new Recurse_Keys_Dropping_ArrayObject( array( 'old' => 'v1' ) ) ) ), array( 'allowed_classes' => $allowed ) );
-      echo json_encode( $exact->getArrayCopy() ), "\n";
-      echo json_encode( $lower->getArrayCopy() ), "\n";
-      echo json_encode( $dropping->getArrayCopy() ), "\n";
-      """
-
-    When I try `wp eval-file recurse-keys-arrayobject-subclass.php`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      Skipping key replacement for an object of class "Recurse_Keys_Lowercase_ArrayObject": its offset semantics are unknown.
-      """
-    And STDERR should contain:
-      """
-      Skipping key replacement for an object of class "Recurse_Keys_Dropping_ArrayObject": its offset semantics are unknown.
-      """
-    And STDOUT should be:
-      """
-      {"NEW":"v1"}
-      {"old":"v1","new":"v2","other":"NEW-val"}
-      {"old":"v1"}
-      """
-
-  # `WpOrg\Requests\Response\Headers` is from Requests 2.0, which was added in 6.2.
-  @require-wp-6.2
-  Scenario: Requests Response Headers offsets are not renamed with --recurse-keys
-    Given a WP install
-    And a recurse-keys-requests-headers.php file:
-      """
-      <?php
-      $allowed = array( 'WpOrg\Requests\Response\Headers' );
-      WP_CLI::add_hook(
-          'search_replace_unserialize_options',
-          function () use ( $allowed ) {
-              return array( 'allowed_classes' => $allowed );
-          }
-      );
-      $headers          = new \WpOrg\Requests\Response\Headers();
-      $headers['x-old'] = 'a';
-      $headers['x-old'] = 'b';
-      $replacer         = new \WP_CLI\SearchReplacer( 'old', 'new', true, false, '', '/', false, -1, true );
-      $result           = unserialize( $replacer->run( serialize( $headers ) ), array( 'allowed_classes' => $allowed ) );
-      echo json_encode( $result->getAll() );
-      """
-
-    When I try `wp eval-file recurse-keys-requests-headers.php`
-    Then the return code should be 0
-    And STDERR should contain:
-      """
-      Skipping key replacement for an object of class "WpOrg\Requests\Response\Headers": its offset semantics are unknown.
-      """
-    And STDOUT should be:
-      """
-      {"x-old":["a","b"]}
       """
 
   Scenario: Unmatched serialized keys, trailing bytes, and cyclic serialized keys are handled safely with --recurse-keys
@@ -3517,100 +3010,4 @@ Feature: Do global search/replace
       a:1:{s:4:"self";a:2:{s:9:"newlonger";s:9:"newlonger";s:4:"self";R:2;}} => 1
       obj:newlonger|different|newlonger|newlonger|newlonger|newlonger
       no_obj:newlonger|different|newlonger|newlonger|newlonger|newlonger
-      """
-
-  Scenario: Custom ArrayAccess containers use iterated values and write back modified clones with --recurse-keys
-    Given a WP install
-    And a recurse-keys-custom-arrayaccess.php file:
-      """
-      <?php
-      class Recurse_Keys_Throwing_Get_ArrayAccess implements ArrayAccess, IteratorAggregate {
-          public $items = array();
-          public function __construct( $items ) {
-              $this->items = $items;
-          }
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              return new ArrayIterator( $this->items );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetExists( $key ) {
-              return isset( $this->items[ $key ] );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetGet( $key ) {
-              throw new Exception( 'offsetGet must not be called' );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetSet( $key, $value ) {
-              $this->items[ $key ] = $value;
-          }
-          #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
-              unset( $this->items[ $key ] );
-          }
-      }
-      class Recurse_Keys_Cloning_ArrayAccess implements ArrayAccess, IteratorAggregate {
-          public $items         = array();
-          public static $writes = array();
-          public function __construct( $items ) {
-              $this->items = $items;
-          }
-          #[ReturnTypeWillChange]
-          public function getIterator() {
-              $clones = array();
-              foreach ( array_keys( $this->items ) as $key ) {
-                  $clones[ $key ] = $this->offsetGet( $key );
-              }
-              return new ArrayIterator( $clones );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetExists( $key ) {
-              return isset( $this->items[ $key ] );
-          }
-          #[ReturnTypeWillChange]
-          public function offsetGet( $key ) {
-              $value = $this->items[ $key ];
-              return is_object( $value ) ? clone $value : $value;
-          }
-          #[ReturnTypeWillChange]
-          public function offsetSet( $key, $value ) {
-              self::$writes[]      = $key;
-              $this->items[ $key ] = $value;
-          }
-          #[ReturnTypeWillChange]
-          public function offsetUnset( $key ) {
-              unset( $this->items[ $key ] );
-          }
-      }
-      $allowed = array( 'stdClass', 'Recurse_Keys_Throwing_Get_ArrayAccess', 'Recurse_Keys_Cloning_ArrayAccess' );
-      WP_CLI::add_hook(
-          'search_replace_unserialize_options',
-          function () use ( $allowed ) {
-              return array( 'allowed_classes' => $allowed );
-          }
-      );
-      $replacer     = new \WP_CLI\SearchReplacer( 'old', 'NEW', true, false, '', '/', false, -1, true );
-      $throwing_get = new Recurse_Keys_Throwing_Get_ArrayAccess( array( 'label' => 'old/value', 'keep' => 'same' ) );
-      $res_get      = unserialize( $replacer->run( serialize( $throwing_get ) ), array( 'allowed_classes' => $allowed ) );
-      $cloning      = new Recurse_Keys_Cloning_ArrayAccess(
-          array(
-              'changed' => (object) array( 'p' => 'old' ),
-              'renamed' => (object) array( 'old' => 'v' ),
-              'same'    => (object) array( 'p' => 'keep' ),
-          )
-      );
-      $res_clone    = unserialize( $replacer->run( serialize( $cloning ) ), array( 'allowed_classes' => $allowed ) );
-      echo json_encode( $res_get->items, JSON_UNESCAPED_SLASHES ), "\n";
-      echo json_encode( $res_clone->items ), "\n";
-      echo json_encode( Recurse_Keys_Cloning_ArrayAccess::$writes ), "\n";
-      """
-
-    When I run `wp eval-file recurse-keys-custom-arrayaccess.php`
-    Then STDERR should be empty
-    And STDOUT should be:
-      """
-      {"label":"NEW/value","keep":"same"}
-      {"changed":{"p":"NEW"},"renamed":{"NEW":"v"},"same":{"p":"keep"}}
-      ["changed","renamed"]
       """

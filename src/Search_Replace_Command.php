@@ -226,7 +226,7 @@ class Search_Replace_Command extends WP_CLI_Command {
 	 * pass --no-recurse-objects to disable.
 	 *
 	 * [--recurse-keys]
-	 * : Enable recursing into array keys and object properties to replace strings.
+	 * : Enable recursing into array keys and `stdClass` property names to replace strings.
 	 * Defaults to false; pass --recurse-keys to enable.
 	 *
 	 * [--verbose]

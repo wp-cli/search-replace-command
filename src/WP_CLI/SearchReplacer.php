@@ -68,20 +68,10 @@ class SearchReplacer {
 	private $log_data = [];
 
 	/**
-	 * Whether renaming the keys or property names of an object failed
-	 * during the current run().
-	 *
-	 * @var bool
-	 */
-	private $key_failure = false;
-
-	/**
 	 * Count of accepted string replacements made by this instance.
 	 *
 	 * Used by replace_key() to keep the original bytes of a serialized key
-	 * when recursive traversal makes no replacement, and by
-	 * replace_object_property_names() to detect in-place changes to objects
-	 * held in ArrayAccess offsets.
+	 * when recursive traversal makes no replacement.
 	 *
 	 * @var int
 	 */
@@ -122,7 +112,7 @@ class SearchReplacer {
 	 * @param string  $regex_delimiter Delimiter for regular expression.
 	 * @param bool    $logging         Whether logging.
 	 * @param integer $regex_limit     The maximum possible replacements for each pattern in each subject string.
-	 * @param bool    $recurse_keys    Should array keys and object property names be recursively replaced?
+	 * @param bool    $recurse_keys    Should array keys and stdClass property names be recursively replaced?
 	 */
 	public function __construct( $from, $to, $recurse_objects = false, $regex = false, $regex_flags = '', $regex_delimiter = '/', $logging = false, $regex_limit = -1, $recurse_keys = false ) {
 		$this->from            = $from;
@@ -161,38 +151,13 @@ class SearchReplacer {
 	 * unserialising any subordinate arrays and performing the replace on those too.
 	 * Ignores any serialized objects unless $recurse_objects is set to true.
 	 *
-	 * With key recursion enabled, the replacement is all or nothing: if
-	 * renaming the keys or property names of any object in $data fails, the
-	 * original $data is returned and no log entries are kept for it. For a
-	 * serialized string (which is all the command passes) that means the value
-	 * is left unchanged. For an array holding live objects or PHP references,
-	 * those objects or referenced values may still have been partly modified
-	 * in place.
-	 *
 	 * @param array<mixed>|string $data       The data to operate on.
 	 * @param bool                $serialised Does the value of $data need to be unserialized?
 	 *
 	 * @return mixed The original data with all elements replaced as needed.
 	 */
 	public function run( $data, $serialised = false ) {
-		if ( ! $this->recurse_keys ) {
-			return $this->run_recursively( $data, $serialised );
-		}
-
-		$log_position      = count( $this->log_data );
-		$this->key_failure = false;
-		try {
-			return $this->run_recursively( $data, $serialised );
-		} catch ( Exception $exception ) {
-			// @phpstan-ignore booleanNot.alwaysTrue (fail_key_replacement() sets $this->key_failure before throwing.)
-			if ( ! $this->key_failure ) {
-				throw $exception;
-			}
-			// @phpstan-ignore deadCode.unreachable (Reachable when fail_key_replacement() sets $this->key_failure.)
-			$this->key_failure = false;
-			array_splice( $this->log_data, $log_position );
-			return $data;
-		}
+		return $this->run_recursively( $data, $serialised );
 	}
 
 	/**
@@ -273,10 +238,19 @@ class SearchReplacer {
 					);
 				} else {
 					try {
-						$is_array_access = $data instanceof \ArrayAccess;
-						if ( $this->recurse_keys ) {
-							$data = $this->replace_object_property_names( $data, $is_array_access, $recursion_level, $visited_data );
+						if ( $this->recurse_keys && \stdClass::class === get_class( $data ) ) {
+							/** @var \stdClass $data */
+							$data = $this->replace_stdclass_property_names( $data, $recursion_level, $visited_data );
 						} else {
+							if ( $this->recurse_keys ) {
+								\WP_CLI::warning(
+									sprintf(
+										'Skipping key replacement for an object of class "%s": only arrays and stdClass are supported.',
+										get_class( $data )
+									)
+								);
+							}
+							$is_array_access = $data instanceof \ArrayAccess;
 							// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 							foreach ( $data as $key => $value ) {
 								$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
@@ -310,11 +284,9 @@ class SearchReplacer {
 				return serialize( $data );
 			}
 		} catch ( Exception $exception ) {
-			// A failed key or property name replacement discards the whole
-			// value, so pass it on up to run(). Also rethrow when $data is the
-			// unserialized form of a nested serialized value, so the caller
-			// keeps its original serialized value instead.
-			if ( $this->key_failure || ( $serialised && $recursion_level > 0 ) ) {
+			// $data is the unserialized form here, so returning it would drop the serialization
+			// the caller expects. Let the caller keep its original serialized value instead.
+			if ( $serialised && $recursion_level > 0 ) {
 				throw $exception;
 			}
 		}
@@ -325,7 +297,7 @@ class SearchReplacer {
 	/**
 	 * Replace occurrences of the search string within a single string.
 	 *
-	 * Used for values as well as array keys and object property names when
+	 * Used for values as well as array keys and stdClass property names when
 	 * key recursion is enabled.
 	 *
 	 * @param string $data The string to operate on.
@@ -600,8 +572,7 @@ class SearchReplacer {
 	 *
 	 * Called once the container has accepted its renames and before recursing
 	 * into its values, so entries stay in order without splicing and copying
-	 * earlier entries in the shared log. If a later step in the same run()
-	 * fails, run() discards all log entries recorded for the value.
+	 * earlier entries in the shared log.
 	 *
 	 * @param array<int|string, int|string> $renames  Map of original key to destination key.
 	 * @param array<int|string, string[]>   $key_logs Pending log entries for each key.
@@ -635,7 +606,7 @@ class SearchReplacer {
 	 */
 	private function replace_array_keys( $data, $recursion_level, $visited_data ) {
 		list( $renames, $key_logs ) = $this->plan_key_renames( array_keys( $data ), $recursion_level );
-		if ( $this->has_destination_collision( $renames, false ) ) {
+		if ( $this->has_destination_collision( $renames ) ) {
 			\WP_CLI::warning( 'Skipping key replacement for an array: two keys would map onto the same key and a value would be lost.' );
 			$renames = array_combine( array_keys( $renames ), array_keys( $renames ) );
 		}
@@ -695,85 +666,34 @@ class SearchReplacer {
 	}
 
 	/**
-	 * Recurse into an object, replacing string property names as well as values.
+	 * Recurse into a stdClass object, replacing string property names as well as values.
 	 *
 	 * All values are read and processed before the object is modified, so a
 	 * renamed property can never overwrite a source property that has not
 	 * been read yet. When two property names would map onto the same name,
-	 * the property names are left unchanged (values are still replaced) and a
-	 * warning is emitted instead of silently discarding a value.
+	 * or a renamed property name would start with a null byte, the property
+	 * names are left unchanged (values are still replaced) and a warning is
+	 * emitted instead of silently discarding a value. Properties that share
+	 * a PHP reference keep sharing it after a rename.
 	 *
-	 * Readonly properties (PHP 8.1+) are never renamed, and no property is
-	 * renamed onto a readonly property. Properties that share a PHP reference
-	 * keep sharing it after a rename. If modifying the object fails, the
-	 * object is not restored: the whole value that run() is processing is
-	 * left unchanged instead (see fail_key_replacement()).
-	 *
-	 * ArrayAccess implementations may normalize offsets on write. Offsets are
-	 * only renamed for exact classes whose offset semantics are known
-	 * (ArrayObject, ArrayIterator and the Requests case-insensitive
-	 * dictionary, excluding subclasses); for any other ArrayAccess
-	 * implementation the original offsets are kept.
-	 *
-	 * @param object       $data            The object to process.
-	 * @param bool         $is_array_access Whether the object implements ArrayAccess.
+	 * @param \stdClass    $data            The object to process.
 	 * @param int          $recursion_level Current recursion depth.
 	 * @param array<mixed> $visited_data    Previously seen arrays and objects.
-	 * @return object The processed object.
+	 * @return \stdClass The processed object.
 	 */
-	private function replace_object_property_names( $data, $is_array_access, $recursion_level, $visited_data ) {
-		$keys            = array();
-		$iterated_values = array();
-		try {
-			// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
-			foreach ( $data as $key => $value ) {
-				$keys[] = $key;
-				if ( $is_array_access ) {
-					$iterated_values[ $key ] = $value;
-				}
-			}
-		} catch ( \Error $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
-			$this->fail_key_replacement( $data, $exception );
-		} catch ( Exception $exception ) {
-			$this->fail_key_replacement( $data, $exception );
+	private function replace_stdclass_property_names( $data, $recursion_level, $visited_data ) {
+		$keys = array();
+		// @phpstan-ignore foreach.nonIterable (Iterating dynamic properties of stdClass.)
+		foreach ( $data as $key => $value ) {
+			$keys[] = $key;
 		}
 		list( $renames, $key_logs ) = $this->plan_key_renames( $keys, $recursion_level );
 
-		if ( ! $is_array_access ) {
-			// Property names are always strings, but as keys of $renames numeric
-			// names such as "8" become integers. Compare them as strings, so that
-			// an unchanged numeric property name is not treated as renamed.
-			foreach ( $renames as $key => $new_key ) {
-				if ( (string) $new_key === (string) $key ) {
-					$renames[ $key ] = $key;
-				}
-			}
-		}
-
-		$case_insensitive = false;
-		$keep_offsets     = false;
-		if ( $is_array_access ) {
-			// Match exact classes only: subclasses (such as WpOrg\Requests\Response\Headers
-			// or custom ArrayObject subclasses) may override offset methods to normalize
-			// keys, transform values, or silently ignore writes.
-			$class = get_class( $data );
-			if ( 'WpOrg\Requests\Utility\CaseInsensitiveDictionary' === $class || 'Requests_Utility_CaseInsensitiveDictionary' === $class ) {
-				$case_insensitive = true;
-			} elseif ( ArrayObject::class !== $class && \ArrayIterator::class !== $class ) {
-				$keep_offsets = true;
-			}
-		}
-
-		$readonly = $is_array_access ? array() : $this->get_readonly_property_names( $data );
+		// Property names are always strings, but as keys of $renames numeric
+		// names such as "8" become integers. Compare them as strings, so that
+		// an unchanged numeric property name is not treated as renamed.
 		foreach ( $renames as $key => $new_key ) {
-			if ( $new_key !== $key && ( isset( $readonly[ $key ] ) || isset( $readonly[ $new_key ] ) ) ) {
-				\WP_CLI::warning(
-					sprintf(
-						'Skipping key replacement for property "%s" of an object of class "%s": a readonly property cannot be renamed or overwritten.',
-						$key,
-						get_class( $data )
-					)
-				);
+			if ( (string) $new_key === (string) $key ) {
 				$renames[ $key ] = $key;
 			}
 		}
@@ -786,188 +706,84 @@ class SearchReplacer {
 			}
 		}
 
-		if ( $renamed && $keep_offsets ) {
-			\WP_CLI::warning(
-				sprintf(
-					'Skipping key replacement for an object of class "%s": its offset semantics are unknown.',
-					get_class( $data )
-				)
-			);
-			$renames = array_combine( array_keys( $renames ), array_keys( $renames ) );
-		} elseif ( $renamed && $this->has_destination_collision( $renames, $case_insensitive ) ) {
-			\WP_CLI::warning( 'Skipping key replacement for an object: two property names would map onto the same name and a value would be lost.' );
-			$renames = array_combine( array_keys( $renames ), array_keys( $renames ) );
+		if ( $renamed ) {
+			if ( $this->has_destination_collision( $renames ) ) {
+				\WP_CLI::warning( 'Skipping key replacement for an object: two property names would map onto the same name and a value would be lost.' );
+				$renamed = false;
+			} else {
+				foreach ( $renames as $key => $new_key ) {
+					if ( $new_key !== $key && 0 === strpos( (string) $new_key, "\0" ) ) {
+						\WP_CLI::warning( 'Skipping key replacement for an object: a property name cannot start with a null byte.' );
+						$renamed = false;
+						break;
+					}
+				}
+			}
 		}
 
-		try {
-			// Take a reference to each property that is renamed, so that it keeps
-			// any reference it shares with other properties. Properties that keep
-			// their name are read and assigned normally, so that, for example,
-			// PHP 8.4 `set` hooks still apply to them.
-			$refs      = array();
-			$originals = array();
-			foreach ( $renames as $key => $new_key ) {
-				if ( $is_array_access ) {
-					// Reuse the value yielded by iteration, matching the flag-off path,
-					// so custom ArrayAccess classes whose offsetGet() throws still work.
-					$originals[ $key ] = $iterated_values[ $key ];
-				} elseif ( $new_key !== $key ) {
-					$refs[ $key ]      = &$data->$key;
-					$originals[ $key ] = $refs[ $key ];
-				} else {
-					$originals[ $key ] = $data->$key;
-				}
+		if ( ! $renamed ) {
+			// @phpstan-ignore foreach.nonIterable (Iterating dynamic properties of stdClass.)
+			foreach ( $data as $key => $value ) {
+				$data->$key = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
 			}
+			return $data;
+		}
 
-			// Stage all processed values before touching the object.
-			$this->commit_key_logs( $renames, $key_logs );
-			$values  = array();
-			$changed = array();
-			foreach ( $renames as $key => $new_key ) {
-				$replacements_before = $this->replacements;
-				$values[ $key ]      = $this->run_recursively( $originals[ $key ], false, $recursion_level + 1, $visited_data );
-				$changed[ $key ]     = $this->replacements !== $replacements_before;
-				if ( isset( $readonly[ $key ] ) && $values[ $key ] !== $originals[ $key ] ) {
-					throw new \Error( sprintf( 'Cannot modify readonly property %s::$%s', get_class( $data ), $key ) ); // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
-				}
+		// Take a reference to each property that is renamed, so that it keeps
+		// any reference it shares with other properties.
+		$refs      = array();
+		$originals = array();
+		foreach ( $renames as $key => $new_key ) {
+			if ( $new_key !== $key ) {
+				$refs[ $key ]      = &$data->$key;
+				$originals[ $key ] = $refs[ $key ];
+			} else {
+				$originals[ $key ] = $data->$key;
 			}
+		}
 
-			foreach ( $renames as $key => $new_key ) {
-				if ( $new_key !== $key ) {
-					$this->remove_property( $data, $is_array_access, $key );
-				}
+		// Stage all processed values before touching the object.
+		$this->commit_key_logs( $renames, $key_logs );
+		$values = array();
+		foreach ( $renames as $key => $new_key ) {
+			$values[ $key ] = $this->run_recursively( $originals[ $key ], false, $recursion_level + 1, $visited_data );
+		}
+
+		foreach ( $renames as $key => $new_key ) {
+			if ( $new_key !== $key ) {
+				unset( $data->$key );
 			}
-			foreach ( $renames as $key => $new_key ) {
-				if ( isset( $readonly[ $key ] ) ) {
-					continue;
-				}
-				if ( $is_array_access && $new_key === $key && ! $changed[ $key ] ) {
-					continue;
-				}
-				if ( $is_array_access ) {
-					$this->write_property( $data, true, $new_key, $values[ $key ] );
-				} elseif ( $new_key !== $key ) {
-					$data->$new_key = &$refs[ $key ];
-					$refs[ $key ]   = $values[ $key ];
-				} else {
-					$data->$key = $values[ $key ];
-				}
+		}
+		foreach ( $renames as $key => $new_key ) {
+			if ( $new_key !== $key ) {
+				$data->$new_key = &$refs[ $key ];
+				$refs[ $key ]   = $values[ $key ];
+			} else {
+				$data->$key = $values[ $key ];
 			}
-		} catch ( \Error $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.errorFound
-			$this->fail_key_replacement( $data, $exception );
-		} catch ( Exception $exception ) {
-			// Custom objects (e.g. ArrayAccess implementations or magic methods)
-			// may throw any exception, for example from offsetSet() or __unset().
-			$this->fail_key_replacement( $data, $exception );
 		}
 
 		return $data;
 	}
 
 	/**
-	 * Abandon the current run() after renaming the keys or property names of an object failed.
-	 *
-	 * The object may be left partly modified, so the whole value that is
-	 * being processed is discarded: run() returns it unchanged instead.
-	 *
-	 * @param object               $data      The object that failed to be modified.
-	 * @param \Throwable|Exception $exception The error or exception thrown.
-	 * @return never
-	 *
-	 * @throws Exception Always, to unwind to run().
-	 */
-	private function fail_key_replacement( $data, $exception ) {
-		if ( $this->key_failure ) {
-			// Already reported by a nested object.
-			throw $exception;
-		}
-		$this->key_failure = true;
-		\WP_CLI::warning(
-			sprintf(
-				'Skipping an inconvertible serialized object of type "%s": the whole value was left unchanged, so replacements might not be complete. Reason: %s.',
-				get_class( $data ),
-				$exception->getMessage()
-			)
-		);
-		throw new Exception( $exception->getMessage(), (int) $exception->getCode(), $exception );
-	}
-
-	/**
-	 * Get the names of the readonly properties of an object.
-	 *
-	 * Readonly properties exist as of PHP 8.1; on older versions there are none.
-	 *
-	 * @param object $data The object to inspect.
-	 * @return array<string, bool> Readonly property names as keys.
-	 */
-	private function get_readonly_property_names( $data ) {
-		$names = array();
-		foreach ( ( new \ReflectionObject( $data ) )->getProperties() as $property ) {
-			if ( method_exists( $property, 'isReadOnly' ) && $property->isReadOnly() ) {
-				$names[ $property->getName() ] = true;
-			}
-		}
-		return $names;
-	}
-
-	/**
 	 * Check whether two renamed keys would end up as the same stored key.
 	 *
 	 * Destination keys are compared by how PHP actually stores them as array
-	 * keys (so `8` and `'08'` stay distinct, while `'8'` and `8` collide), and
-	 * optionally case-insensitively for containers that normalize offsets.
+	 * keys (so `8` and `'08'` stay distinct, while `'8'` and `8` collide).
 	 *
-	 * @param array<int|string, int|string> $renames          Map of original key to destination key.
-	 * @param bool                          $case_insensitive Whether destination keys are compared case-insensitively.
+	 * @param array<int|string, int|string> $renames Map of original key to destination key.
 	 * @return bool Whether at least two destination keys collide.
 	 */
-	private function has_destination_collision( $renames, $case_insensitive ) {
+	private function has_destination_collision( $renames ) {
 		$seen = array();
 		foreach ( $renames as $new_key ) {
-			if ( $case_insensitive && is_string( $new_key ) ) {
-				$new_key = strtolower( $new_key );
-			}
 			if ( isset( $seen[ $new_key ] ) ) {
 				return true;
 			}
 			$seen[ $new_key ] = true;
 		}
 		return false;
-	}
-
-	/**
-	 * Remove one property or offset from an object or ArrayAccess instance.
-	 *
-	 * @param object     $data            The object to modify, by reference.
-	 * @param bool       $is_array_access Whether the object implements ArrayAccess.
-	 * @param int|string $key             The property name or offset.
-	 * @return void
-	 */
-	private function remove_property( &$data, $is_array_access, $key ) {
-		if ( $is_array_access ) {
-			/** @var \ArrayAccess<int|string, mixed> $data */
-			unset( $data[ $key ] );
-		} else {
-			unset( $data->$key );
-		}
-	}
-
-	/**
-	 * Write one property or offset on an object or ArrayAccess instance.
-	 *
-	 * @param object     $data            The object to modify, by reference.
-	 * @param bool       $is_array_access Whether the object implements ArrayAccess.
-	 * @param int|string $key             The property name or offset.
-	 * @param mixed      $value           The value to write.
-	 * @return void
-	 */
-	private function write_property( &$data, $is_array_access, $key, $value ) {
-		if ( $is_array_access ) {
-			/** @var \ArrayAccess<int|string, mixed> $data */
-			$data[ $key ] = $value;
-		} else {
-			$data->$key = $value;
-		}
 	}
 
 	/**
