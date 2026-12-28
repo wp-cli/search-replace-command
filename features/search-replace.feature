@@ -2023,6 +2023,32 @@ Feature: Do global search/replace
       """
 
   @require-mysql
+  Scenario: Skip values that would be too long for the column instead of cutting them off
+    Given a WP install
+    And I run `wp db query "CREATE TABLE wp_downloads ( id int(11) unsigned NOT NULL, url VARCHAR(30), note TINYTEXT, PRIMARY KEY (id) ) DEFAULT CHARSET=utf8mb4;"`
+    And I run `wp db query "INSERT INTO wp_downloads VALUES (1, 'http://old.test/long/file1.zip', CONCAT('http://old.test/', REPEAT('é', 119), 'x')), (2, 'http://old.test/é/file123.zip', 'http://old.test/'), (3, NULL, NULL);"`
+
+    When I try `wp search-replace http://old.test https://new.test wp_downloads --all-tables-with-prefix`
+    Then STDERR should contain:
+      """
+      Skipped 1 row in column 'url' of table 'wp_downloads', as the new value is too long for the column.
+      """
+    And STDERR should contain:
+      """
+      Skipped 1 row in column 'note' of table 'wp_downloads', as the new value is too long for the column.
+      """
+    And STDOUT should be a table containing rows:
+      | Table        | Column | Replacements | Type |
+      | wp_downloads | url    | 1            | SQL  |
+      | wp_downloads | note   | 1            | SQL  |
+
+    When I run `wp db query "SELECT id, url, LENGTH(note) FROM wp_downloads ORDER BY id" --skip-column-names`
+    Then STDOUT should be a table containing rows:
+      | 1 | http://old.test/long/file1.zip | 255  |
+      | 2 | https://new.test/é/file123.zip | 17   |
+      | 3 | NULL                           | NULL |
+
+  @require-mysql
   Scenario: Report types and counts are based on serialized data in the column
     Given a WP install
     And I run `wp option add sr_serialized_match '{"url":"https://match.example/x"}' --format=json`
