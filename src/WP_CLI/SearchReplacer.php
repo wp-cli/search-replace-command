@@ -124,17 +124,18 @@ class SearchReplacer {
 	 * @return mixed The original data with all elements replaced as needed.
 	 */
 	public function run( $data, $serialised = false ) {
-		return $this->run_recursively( $data, $serialised );
+		return $this->run_recursively( $data, $serialised, new \SplObjectStorage() );
 	}
 
 	/**
-	 * @param mixed        $data            The data to operate on.
-	 * @param bool         $serialised      Does the value of $data need to be unserialized?
-	 * @param int          $recursion_level Current recursion depth within the original data.
-	 * @param array<mixed> $visited_data    Data that has been seen in previous recursion iterations.
+	 * @param mixed                            $data            The data to operate on.
+	 * @param bool                             $serialised      Does the value of $data need to be unserialized?
+	 * @param \SplObjectStorage<object, mixed> $visited_objects Objects that have already been processed during this run.
+	 * @param int                              $recursion_level Current recursion depth within the original data.
+	 * @param array<mixed>                     $visited_data    Arrays that have been seen in previous recursion iterations.
 	 * @return mixed The data with all elements replaced as needed.
 	 */
-	private function run_recursively( $data, $serialised, $recursion_level = 0, $visited_data = array() ) {
+	private function run_recursively( $data, $serialised, $visited_objects, $recursion_level = 0, $visited_data = array() ) {
 
 		// some unseriliased data cannot be re-serialised eg. SimpleXMLElements
 		try {
@@ -146,8 +147,15 @@ class SearchReplacer {
 					return $data;
 				}
 
-				if ( is_array( $data ) || is_object( $data ) ) {
-					// If we've seen this exact object or array before, short circuit
+				if ( is_object( $data ) ) {
+					// Objects are modified in place, and the same object can be used in several places.
+					// Processing it again would repeat the replacement on values that were already replaced.
+					if ( isset( $visited_objects[ $data ] ) ) {
+						return $data;
+					}
+					$visited_objects[ $data ] = true;
+				} elseif ( is_array( $data ) ) {
+					// If we've seen this exact array before, short circuit
 					if ( in_array( $data, $visited_data, true ) ) {
 						return $data; // Avoid infinite loops when there's a cycle
 					}
@@ -181,11 +189,11 @@ class SearchReplacer {
 			}
 
 			if ( false !== $unserialized ) {
-				$data = $this->run_recursively( $unserialized, true, $recursion_level + 1 );
+				$data = $this->run_recursively( $unserialized, true, $visited_objects, $recursion_level + 1 );
 			} elseif ( is_array( $data ) ) {
 				$keys = array_keys( $data );
 				foreach ( $keys as $key ) {
-					$data[ $key ] = $this->run_recursively( $data[ $key ], false, $recursion_level + 1, $visited_data );
+					$data[ $key ] = $this->run_recursively( $data[ $key ], false, $visited_objects, $recursion_level + 1, $visited_data );
 				}
 			} elseif ( $this->recurse_objects && is_object( $data ) ) {
 				if ( $data instanceof \__PHP_Incomplete_Class ) {
@@ -201,7 +209,7 @@ class SearchReplacer {
 						$is_array_access = $data instanceof \ArrayAccess;
 						// @phpstan-ignore foreach.nonIterable (Iterating visible properties of arbitrary unserialized objects, or Traversable.)
 						foreach ( $data as $key => $value ) {
-							$value = $this->run_recursively( $value, false, $recursion_level + 1, $visited_data );
+							$value = $this->run_recursively( $value, false, $visited_objects, $recursion_level + 1, $visited_data );
 							if ( $is_array_access ) {
 								$data[ $key ] = $value;
 							} else {
