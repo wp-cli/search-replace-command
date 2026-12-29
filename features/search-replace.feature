@@ -2025,8 +2025,15 @@ Feature: Do global search/replace
   @require-mysql
   Scenario: Skip values that would be too long for the column instead of cutting them off
     Given a WP install
-    And I run `wp db query "CREATE TABLE wp_downloads ( id int(11) unsigned NOT NULL, url VARCHAR(30), note TINYTEXT, PRIMARY KEY (id) ) DEFAULT CHARSET=utf8mb4;"`
-    And I run `wp db query "INSERT INTO wp_downloads VALUES (1, 'http://old.test/long/file1.zip', CONCAT('http://old.test/', REPEAT('é', 119), 'x')), (2, 'http://old.test/é/file123.zip', 'http://old.test/'), (3, NULL, NULL);"`
+    And a downloads.sql file:
+      """
+      CREATE TABLE wp_downloads ( id int(11) unsigned NOT NULL, url VARCHAR(30), note TINYTEXT, PRIMARY KEY (id) ) DEFAULT CHARSET=utf8mb4;
+      INSERT INTO wp_downloads VALUES
+        (1, 'http://old.test/long/file1.zip', CONCAT('http://old.test/', REPEAT('é', 119), 'x')),
+        (2, 'http://old.test/é/file123.zip', 'http://old.test/'),
+        (3, NULL, NULL);
+      """
+    And I run `wp db query < downloads.sql`
 
     When I try `wp search-replace http://old.test https://new.test wp_downloads --all-tables-with-prefix`
     Then STDERR should contain:
