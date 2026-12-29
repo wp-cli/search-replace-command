@@ -786,20 +786,42 @@ class Search_Replace_Command extends WP_CLI_Command {
 				$count = (int) $wpdb->get_var( $sql );
 			}
 		} else {
+			$new_value_sql = "REPLACE($col_sql" . $wpdb->prepare( ', %s, %s)', $old, $new );
 			if ( $has_json ) {
 				// Single nested REPLACE handles both plain and JSON-encoded forms in one pass.
-				$sql = "UPDATE $table_sql SET $col_sql = REPLACE(REPLACE($col_sql"
-					. $wpdb->prepare( ', %s, %s), %s, %s);', $old, $new, $old_json, $new_json );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
-				$count = (int) $wpdb->query( $sql );
-			} else {
-				$sql = "UPDATE $table_sql SET $col_sql = REPLACE($col_sql"
-					. $wpdb->prepare( ', %s, %s);', $old, $new );
-				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
-				$count = (int) $wpdb->query( $sql );
+				$new_value_sql = "REPLACE($new_value_sql" . $wpdb->prepare( ', %s, %s)', $old_json, $new_json );
 			}
+
+			// WordPress disables the strict SQL mode, so MySQL would cut off values that no longer fit.
+			$too_long_sql = '';
+			$too_long     = 0;
+			if ( strlen( $new ) > strlen( $old ) || strlen( $new_json ) > strlen( $old_json ) ) {
+				$too_long_sql = self::get_too_long_condition( $table, $col, $new_value_sql );
+			}
+			if ( '' !== $too_long_sql ) {
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+				$too_long = (int) $wpdb->get_var( "SELECT COUNT(*) FROM $table_sql WHERE $too_long_sql" );
+			}
+
+			$sql = "UPDATE $table_sql SET $col_sql = $new_value_sql";
+			if ( $too_long > 0 ) {
+				$sql .= " WHERE NOT ( $too_long_sql )";
+			}
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- identifiers escaped through self::esc_sql_ident, values prepared above
+			$count = (int) $wpdb->query( $sql );
 			if ( $wpdb->last_error ) {
 				WP_CLI::warning( sprintf( "Error updating column '%s' in table '%s': %s", $col, $table, $wpdb->last_error ) );
+			} elseif ( $too_long > 0 ) {
+				WP_CLI::warning(
+					sprintf(
+						1 === $too_long
+							? "Skipped %d row in column '%s' of table '%s', as the new value is too long for the column."
+							: "Skipped %d rows in column '%s' of table '%s', as the new values are too long for the column.",
+						$too_long,
+						$col,
+						$table
+					)
+				);
 			}
 		}
 
@@ -808,6 +830,29 @@ class Search_Replace_Command extends WP_CLI_Command {
 			WP_CLI::log( sprintf( '%d rows affected using SQL (in %ss).', $count, $time ) );
 		}
 		return $count;
+	}
+
+	/**
+	 * Builds an SQL condition for the rows whose new value does not fit in the column.
+	 *
+	 * @param string $table         Table name.
+	 * @param string $col           Column name.
+	 * @param string $new_value_sql SQL expression for the new value.
+	 * @return string The condition, or an empty string if there is no limit to check.
+	 */
+	private static function get_too_long_condition( $table, $col, $new_value_sql ) {
+		global $wpdb;
+
+		$max_length = $wpdb->get_col_length( $table, $col );
+
+		// LONGTEXT columns are as good as unlimited, and often large, so don't scan them.
+		if ( ! is_array( $max_length ) || ! is_int( $max_length['length'] ) || $max_length['length'] >= 4294967295 ) {
+			return '';
+		}
+
+		$length_function = 'char' === $max_length['type'] ? 'CHAR_LENGTH' : 'LENGTH';
+
+		return "$length_function($new_value_sql) > " . $max_length['length'];
 	}
 
 	/**
