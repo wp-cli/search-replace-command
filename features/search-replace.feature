@@ -1495,6 +1495,7 @@ Feature: Do global search/replace
     And a check.php file:
       """
       <?php
+      wp_cache_flush(); // A persistent object cache still has the old value.
       $value = get_option( 'repeated_objects' );
       echo $value['first']->url . PHP_EOL;
       echo $value['third'][1]->url . PHP_EOL;
