@@ -1473,6 +1473,47 @@ Feature: Do global search/replace
       https://old.example.com/feed
       """
 
+  Scenario: Objects used several times in serialized data are only replaced once
+    Given a WP install
+    And a setup.php file:
+      """
+      <?php
+      $shared       = (object) [ 'url' => 'https://example.com/shared' ];
+      $parent       = (object) [ 'url' => 'https://example.com/parent' ];
+      $child        = (object) [ 'url' => 'https://example.com/child' ];
+      $child->up    = $parent;
+      $parent->down = $child;
+      update_option(
+          'repeated_objects',
+          [
+              'first'  => $shared,
+              'second' => $shared,
+              'third'  => [ $shared, $child, $parent ],
+          ]
+      );
+      """
+    And a check.php file:
+      """
+      <?php
+      wp_cache_flush(); // A persistent object cache still has the old value.
+      $value = get_option( 'repeated_objects' );
+      echo $value['first']->url . PHP_EOL;
+      echo $value['third'][1]->url . PHP_EOL;
+      echo $value['third'][2]->url . PHP_EOL;
+      echo $value['first'] === $value['second'] && $value['first'] === $value['third'][0] ? 'same object' : 'different objects';
+      """
+    And I run `wp eval-file setup.php`
+
+    When I run `wp search-replace example.com staging.example.com --include-columns=option_value`
+    And I run `wp eval-file check.php`
+    Then STDOUT should be:
+      """
+      https://staging.example.com/shared
+      https://staging.example.com/child
+      https://staging.example.com/parent
+      same object
+      """
+
   # Typed properties were added in PHP 7.4.
   @require-php-7.4
   Scenario: Search-replace keeps the serialized string around an inconvertible serialized object
