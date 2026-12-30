@@ -2061,6 +2061,7 @@ Feature: Do global search/replace
           'i:5; https://old.example',
           'a:0:{} } https://old.example;',
           'a:0:{}i:1;',
+          'a:0:{}b:0;' . $serialized,
           $serialized,
           $serialized . ' ',
           $serialized . '}',
@@ -2085,6 +2086,7 @@ Feature: Do global search/replace
       [i:5; https://new.example.com]
       [a:0:{} } https://new.example.com;]
       [a:0:{}i:1;]
+      [a:0:{}b:0;a:1:{i:0;s:23:"https://new.example.com";}]
       [a:1:{i:0;s:23:"https://new.example.com";}]
       [a:1:{i:0;s:23:"https://new.example.com";} ]
       [a:1:{i:0;s:23:"https://new.example.com";}}]
