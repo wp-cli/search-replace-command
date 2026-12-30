@@ -2023,6 +2023,82 @@ Feature: Do global search/replace
       """
 
   @require-mysql
+  Scenario: Search-replace keeps the text after serialized data
+    Given a WP install
+    And I run `wp post create --post_title='Text' --post_content='a:1:{s:3:"url";s:19:"https://old.example";} is explained at https://old.example/docs' --porcelain`
+    And save STDOUT as {POST_ID}
+    And I run `wp option add sr_nested '["i:5; see https://old.example/a","https://old.example/b"]' --format=json`
+
+    When I run `wp search-replace https://old.example https://much-longer.example --include-columns=post_content,option_value`
+    Then STDOUT should contain:
+      """
+      Success: Made 2 replacements.
+      """
+
+    When I run `wp post get {POST_ID} --field=post_content`
+    Then STDOUT should be:
+      """
+      a:1:{s:3:"url";s:27:"https://much-longer.example";} is explained at https://much-longer.example/docs
+      """
+
+    When I run `wp option get sr_nested --format=json`
+    Then STDOUT should be:
+      """
+      ["i:5; see https:\/\/much-longer.example\/a","https:\/\/much-longer.example\/b"]
+      """
+
+  Scenario: Search-replace handles serialized data and the text after it separately
+    Given a WP install
+    And a search-replace-extra-text.php file:
+      """
+      <?php
+      $object       = new stdClass();
+      $object->self = $object;
+      $object->url  = 'https://old.example';
+      $serialized   = serialize( array( 'https://old.example' ) );
+      $values       = array(
+          'N; https://old.example',
+          'i:5; https://old.example',
+          'a:0:{} } https://old.example;',
+          'a:0:{}i:1;',
+          $serialized,
+          $serialized . ' ',
+          $serialized . '}',
+          $serialized . ' https://old.example',
+          $serialized . $serialized,
+          $serialized . "\n" . $serialized . "\n",
+          serialize( $serialized ),
+          serialize( array( $object, $object ) ),
+      );
+      $replacer     = new \WP_CLI\SearchReplacer( 'https://old.example', 'https://new.example.com', true );
+      foreach ( $values as $value ) {
+          echo '[', $replacer->run( $value ), ']', PHP_EOL;
+      }
+      $replacer = new \WP_CLI\SearchReplacer( '.*o.*|^$', 'new', true, true );
+      echo '[', $replacer->run( 's:3:"old";s:3:"foo";' ), ']', PHP_EOL;
+      """
+
+    When I run `wp eval-file search-replace-extra-text.php`
+    Then STDOUT should be:
+      """
+      [N; https://new.example.com]
+      [i:5; https://new.example.com]
+      [a:0:{} } https://new.example.com;]
+      [a:0:{}i:1;]
+      [a:1:{i:0;s:23:"https://new.example.com";}]
+      [a:1:{i:0;s:23:"https://new.example.com";} ]
+      [a:1:{i:0;s:23:"https://new.example.com";}}]
+      [a:1:{i:0;s:23:"https://new.example.com";} https://new.example.com]
+      [a:1:{i:0;s:23:"https://new.example.com";}a:1:{i:0;s:23:"https://new.example.com";}]
+      [a:1:{i:0;s:23:"https://new.example.com";}
+      a:1:{i:0;s:23:"https://new.example.com";}
+      ]
+      [s:41:"a:1:{i:0;s:23:"https://new.example.com";}";]
+      [a:2:{i:0;O:8:"stdClass":2:{s:4:"self";r:2;s:3:"url";s:23:"https://new.example.com";}i:1;r:2;}]
+      [s:3:"new";s:3:"new";]
+      """
+
+  @require-mysql
   Scenario: Report types and counts are based on serialized data in the column
     Given a WP install
     And I run `wp option add sr_serialized_match '{"url":"https://match.example/x"}' --format=json`
