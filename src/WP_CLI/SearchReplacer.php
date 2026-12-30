@@ -162,6 +162,7 @@ class SearchReplacer {
 				$error_reporting = error_reporting();
 				error_reporting( $error_reporting & ~E_NOTICE & ~E_WARNING );
 				$unserialized = is_string( $data ) ? @unserialize( $data, $this->unserialize_options ) : false;
+				$parts        = is_string( $data ) && false !== $unserialized ? $this->split_serialized_data( $data ) : array();
 				error_reporting( $error_reporting );
 
 			} catch ( \TypeError $exception ) { // phpcs:ignore PHPCompatibility.Classes.NewClasses.typeerrorFound
@@ -180,7 +181,13 @@ class SearchReplacer {
 				throw new Exception( $exception->getMessage(), $exception->getCode(), $exception );
 			}
 
-			if ( false !== $unserialized ) {
+			if ( count( $parts ) > 1 ) {
+				$data = '';
+				foreach ( $parts as $part ) {
+					$new_part = $this->run_recursively( $part, false, $recursion_level + 1 );
+					$data    .= is_string( $new_part ) ? $new_part : $part;
+				}
+			} elseif ( false !== $unserialized ) {
 				$data = $this->run_recursively( $unserialized, true, $recursion_level + 1 );
 			} elseif ( is_array( $data ) ) {
 				$keys = array_keys( $data );
@@ -270,6 +277,60 @@ class SearchReplacer {
 		}
 
 		return $data;
+	}
+
+	/**
+	 * Splits a string that starts with serialized data after each serialized value.
+	 *
+	 * unserialize() ignores everything after the first value, so serializing its result again would drop the rest.
+	 *
+	 * @param string $data String that can be unserialized.
+	 * @return array<string> Non-empty parts that together are the original string.
+	 */
+	private function split_serialized_data( $data ) {
+		// A single serialized value is incomplete without its last character.
+		if ( ! $this->starts_with_serialized_data( substr( $data, 0, -1 ) ) ) {
+			return array( $data );
+		}
+
+		$parts = array();
+		while ( $this->starts_with_serialized_data( $data ) ) {
+			// The value ends where the shortest string that can be unserialized does.
+			$too_short = 0;
+			$size      = 16;
+			while ( ! $this->starts_with_serialized_data( substr( $data, 0, $size ) ) ) {
+				$too_short = $size;
+				$size     *= 2;
+			}
+			while ( $size - $too_short > 1 ) {
+				$middle = intdiv( $too_short + $size, 2 );
+				if ( ! $this->starts_with_serialized_data( substr( $data, 0, $middle ) ) ) {
+					$too_short = $middle;
+				} else {
+					$size = $middle;
+				}
+			}
+
+			$whitespace = strspn( $data, " \t\n\r", $size );
+			$parts[]    = substr( $data, 0, $size );
+			$parts[]    = substr( $data, $size, $whitespace );
+			$data       = substr( $data, $size + $whitespace );
+		}
+		$parts[] = $data;
+
+		// A regular expression could match an empty part.
+		return array_diff( $parts, array( '' ) );
+	}
+
+	/**
+	 * Checks whether a string starts with a complete serialized value.
+	 *
+	 * @param string $data String to check.
+	 * @return bool
+	 */
+	private function starts_with_serialized_data( $data ) {
+		// unserialize() also returns false for a serialized false.
+		return 0 === strpos( $data, 'b:0;' ) || false !== @unserialize( $data, array( 'allowed_classes' => false ) );
 	}
 
 	/**

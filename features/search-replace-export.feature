@@ -512,3 +512,22 @@ Feature: Search / replace with file export
       """
      ('9999', '9999', '', 'foo')
       """
+
+  @require-mysql
+  Scenario: Search / replace export keeps the text after serialized data in rows without a match
+    Given a WP install
+    And I run `wp post create --post_title='Text' --post_content='a:0:{} is an empty array' --porcelain`
+    And save STDOUT as {POST_ID}
+
+    When I run `wp search-replace no-such-string other-string wp_posts --export=wordpress.sql`
+    Then STDOUT should contain:
+      """
+      Success: Made 0 replacements and exported to wordpress.sql.
+      """
+
+    When I run `wp db import wordpress.sql`
+    And I run `wp post get {POST_ID} --field=post_content`
+    Then STDOUT should be:
+      """
+      a:0:{} is an empty array
+      """
